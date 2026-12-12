@@ -4018,7 +4018,6 @@ extern "C" __global__ void write_through_table(
     /// (`segment_root`) prevents direct non-kernel barrier fan-out deadlocks
     /// while preserving full pre-wait kernel DAG concurrency.
     #[test]
-    #[allow(clippy::disallowed_methods)]
     fn queued_64_host_gated_graphs_with_pre_wait_forks_do_not_deadlock_transfer_kernel() {
         let Some((
             _exclusive,
@@ -4110,62 +4109,62 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         let (reactor_done_tx, reactor_done_rx) = std::sync::mpsc::sync_channel(1);
         let reactor = seismic_threads::spawn("p3-queued-64-host-gated-reactor", move || {
             let outcome = seismic_threads::recoverable(|| -> Result<(), String> {
-            struct ReleaseGates {
-                land: std::sync::Arc<HostWord>,
-                file: std::sync::Arc<HostWord>,
-                final_gen: u32,
-            }
-            impl Drop for ReleaseGates {
-                fn drop(&mut self) {
-                    self.land.store(self.final_gen);
-                    self.file.store(self.final_gen);
+                struct ReleaseGates {
+                    land: std::sync::Arc<HostWord>,
+                    file: std::sync::Arc<HostWord>,
+                    final_gen: u32,
                 }
-            }
-            let _release = ReleaseGates {
-                land: std::sync::Arc::clone(&lg),
-                file: std::sync::Arc::clone(&fg),
-                final_gen: GRAPHS as u32,
-            };
-            while !ready_t.load(std::sync::atomic::Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            let bufs_t = [(out_t.as_ref(), 0u64)];
-            for gi in 0..GRAPHS {
-                let gen = (gi + 1) as u32;
-                transfer
-                    .write_word(lg.device_address(), gen)
-                    .map_err(|e| format!("write land_gate {gen}: {e}"))?;
-                if !hd.wait(|v| v >= gen, std::time::Duration::from_secs(5)) {
-                    return Err(format!("compute stream stalled before host_done={gen}"));
+                impl Drop for ReleaseGates {
+                    fn drop(&mut self) {
+                        self.land.store(self.final_gen);
+                        self.file.store(self.final_gen);
+                    }
                 }
-                let xfer_slot = GRAPHS * SLOTS_PER_GRAPH + gi;
-                let launch = DirectLaunch {
-                    module: &module_t,
-                    function: 0,
-                    buffers: &bufs_t,
-                    words: &wt_t[xfer_slot],
-                    scalar_results: Some((scalars_t.as_ref(), 0)),
-                    grid: [1, 1, 1],
-                    block: [1, 1, 1],
-                    shared_bytes: 0,
+                let _release = ReleaseGates {
+                    land: std::sync::Arc::clone(&lg),
+                    file: std::sync::Arc::clone(&fg),
+                    final_gen: GRAPHS as u32,
                 };
-                transfer
-                    .with_direct_batch_signaled(gen, &[], false, |tb| tb.launch(&launch))
-                    .map_err(|e| format!("transfer launch {gen}: {e:?}"))?;
-                transfer
-                    .write_word(fg.device_address(), gen)
-                    .map_err(|e| format!("write file_gate {gen}: {e}"))?;
-                if !transfer
-                    .wait(gen, std::time::Duration::from_secs(5))
-                    .map_err(|e| format!("transfer wait {gen}: {e}"))?
-                {
-                    return Err(format!(
-                        "transfer kernel deadlocked behind 64 queued host-gated graphs at gen={gen}"
-                    ));
+                while !ready_t.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
                 }
-            }
-            Ok(())
-            });
+                let bufs_t = [(out_t.as_ref(), 0u64)];
+                for gi in 0..GRAPHS {
+                    let gen = (gi + 1) as u32;
+                    transfer
+                        .write_word(lg.device_address(), gen)
+                        .map_err(|e| format!("write land_gate {gen}: {e}"))?;
+                    if !hd.wait(|v| v >= gen, std::time::Duration::from_secs(5)) {
+                        return Err(format!("compute stream stalled before host_done={gen}"));
+                    }
+                    let xfer_slot = GRAPHS * SLOTS_PER_GRAPH + gi;
+                    let launch = DirectLaunch {
+                        module: &module_t,
+                        function: 0,
+                        buffers: &bufs_t,
+                        words: &wt_t[xfer_slot],
+                        scalar_results: Some((scalars_t.as_ref(), 0)),
+                        grid: [1, 1, 1],
+                        block: [1, 1, 1],
+                        shared_bytes: 0,
+                    };
+                    transfer
+                        .with_direct_batch_signaled(gen, &[], false, |tb| tb.launch(&launch))
+                        .map_err(|e| format!("transfer launch {gen}: {e:?}"))?;
+                    transfer
+                        .write_word(fg.device_address(), gen)
+                        .map_err(|e| format!("write file_gate {gen}: {e}"))?;
+                    if !transfer
+                        .wait(gen, std::time::Duration::from_secs(5))
+                        .map_err(|e| format!("transfer wait {gen}: {e}"))?
+                    {
+                        return Err(format!(
+                            "transfer kernel deadlocked behind 64 queued host-gated graphs at gen={gen}"
+                        ));
+                    }
+                }
+                Ok(())
+                });
             let _ = reactor_done_tx.send(());
             outcome
         })
