@@ -179,3 +179,66 @@ The connected GitHub interface permits source inspection and repository writes, 
 3. Integrate faulting into the production uncertain-submission quarantine seam while retaining unsafe permits/events/executables; make fallible entrants fail fast and make Drop paths non-panicking and fail-safe.
 4. Replace the blocked-waiter CPU-only expectation with bounded error-delivery, original-error, no-drop/quarantine and lock-not-held-during-poll tests.
 5. Only after narrow compile/tests and denied Clippy pass, create an independent production repair commit, then verify cloud CI against that exact new SHA and append the evidence here.
+
+
+
+## 2026-12-12 — Executable workspace attempt and CI capability check
+
+### Frozen source and branch state
+
+- Repository: `czp3200-code/magnitude-next`.
+- Production source baseline remains `8fb707a153cef539770facbdd0d486580c0933d1`.
+- Repair branch: `fix/p3-reactor-teardown-lifecycle`.
+- Current branch HEAD before this ledger entry: `b325e8256bc998e9a17395f1eb4a519870981991`.
+- The immediately preceding ledger-only commit is a documentation change; it is not a production repair and does not move the source baseline.
+
+### Task 1 — establish an executable source workspace
+
+Status: BLOCKED, with environment evidence recorded.
+
+Actions and observations:
+1. Attempted a shallow, single-branch clone of the repair branch:
+   `git clone --filter=blob:none --no-checkout --single-branch --branch fix/p3-reactor-teardown-lifecycle https://github.com/czp3200-code/magnitude-next.git magnitude-next`.
+   Result: failed before checkout with `Could not resolve host: github.com`.
+2. Inspected the actual runner toolchain:
+   - `git version 2.47.3` is installed.
+   - `rustc` is not installed.
+   - `cargo` is not installed.
+   - DNS lookup for `github.com` returns no address.
+3. Verified the repository-pinned toolchain from both `rust-toolchain.toml` and `inference/rust-toolchain.toml`: Rust `1.91.1`, minimal profile, `clippy` and `rustfmt`.
+4. Re-read `AGENTS.md` and `inference/AGENTS.md`: inference changes require the prescribed `mrig check`/Clippy discipline; hardware checks and measurements go through `mrig`. No `mrig` runner or executable Rust toolchain is available in this session.
+5. Inspected repository workflow definitions. The visible `phase-a2-production.yml` workflow is scoped to the unrelated branches `production/phase-a2-dual-guard` and `audit/phase-a2-1-panic-matrix-daa0be`; it is not an authorized validation route for this repair branch. The desktop-native workflow does not validate the CUDA MemoryGate paths.
+
+No source files were changed, no patch was staged, and no production commit was created. The GitHub source API can provide read-only source inspection but cannot replace a local checkout/compiler/test runner. Proceeding with a production patch without the mandated build/test path would violate the project validation rules.
+
+### Task 2 — exact-SHA CI status recheck
+
+For source baseline `8fb707a153cef539770facbdd0d486580c0933d1`:
+- Combined commit statuses: empty.
+- Push workflow runs: empty.
+- Pull-request workflow runs: empty.
+
+For prior ledger commit `b325e8256bc998e9a17395f1eb4a519870981991`:
+- Combined commit statuses: empty.
+- Push workflow runs: empty.
+- Pull-request workflow runs: empty.
+
+These are no-record results, not successful checks. No CI pass is claimed.
+
+### Round disposition
+
+- Executable checkout/build environment: BLOCKED by DNS/network unavailability and missing Rust/Cargo.
+- MemoryGate production implementation: NOT STARTED; deliberately withheld rather than pushing uncompiled code.
+- CPU-only regression tests: NOT RUN; no runnable workspace/compiler.
+- Production repair commit: NONE.
+- P3: NOT COMPLETE.
+
+### Next handoff — exact actions
+
+1. Resume with a network-enabled checkout or an authorized connected runner that can clone `czp3200-code/magnitude-next` at `8fb707a153cef539770facbdd0d486580c0933d1`; verify `git rev-parse HEAD` before edits.
+2. Install/use the repository-pinned Rust `1.91.1` toolchain with `clippy` and `rustfmt`; follow the repo's `mrig` check requirements.
+3. Implement typed persistent MemoryGate fault state preserving the first original `DriverError` and flight identity; poll completion outside the gate mutex with single-poller ownership and reconciliation.
+4. Integrate uncertain-submission faulting into the production quarantine/Drop seam while retaining all resources whose completion is unproven; ensure existing and new entrants fail fast and Drop never panics during unwind.
+5. Replace blocked-waiter tests with CPU-only bounded error-propagation, original-cause, resource-retention, and lock-not-held-during-poll tests.
+6. Run the narrow required compile/tests and denied Clippy checks before making an independent production repair commit.
+7. Verify cloud CI/status for that exact production commit SHA, then update this ledger with actual results. Do not infer CI success from an empty status.
