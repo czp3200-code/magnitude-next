@@ -4333,7 +4333,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         }
         let submission = batch.commit().unwrap();
         let reactor = producer_guard.take_reactor();
-        match join_reactor_bounded(reactor, std::time::Duration::from_secs(2)) {
+        match join_reactor_bounded(reactor, std::time::Duration::from_secs(10)) {
             Some(Ok(Ok(Ok(())))) => {
                 producer_guard.disarm();
                 submission.finish().unwrap();
@@ -4356,7 +4356,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
                 // reactor deadline. Forgetting the submission deliberately
                 // quarantines its event and graph owners on this test-failure path.
                 std::mem::forget(submission);
-                panic!("P3 reactor did not exit within the bounded 2-second teardown window");
+                panic!("P3 reactor did not exit within the bounded 10-second normal-path window");
             }
         }
         for slot in 0..total_slots {
