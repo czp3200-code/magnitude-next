@@ -89,12 +89,19 @@ jobs:
           echo "check_run_id=$check_run_id" >> "$GITHUB_OUTPUT"
           printf 'Created Check Run %s for target SHA %s\n' "$check_run_id" "$TARGET_SHA" | tee artifacts/check-run.txt
 
-      - name: Checkout exact target commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ steps.prepare.outputs.target_sha }}
-          fetch-depth: 1
-          persist-credentials: false
+      - name: Fetch and checkout exact target commit (without submodule cleanup)
+        id: checkout_exact
+        env:
+          TARGET_SHA: ${{ steps.prepare.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          git init "$GITHUB_WORKSPACE"
+          git -C "$GITHUB_WORKSPACE" remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin "$TARGET_SHA"
+          git -C "$GITHUB_WORKSPACE" checkout --detach FETCH_HEAD
+          actual_sha="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+          printf 'Requested SHA: %s\\nFetched HEAD: %s\\n' "$TARGET_SHA" "$actual_sha" | tee artifacts/checkout-fetch.txt
+          test "$actual_sha" = "$TARGET_SHA"
 
       - name: Assert checkout SHA and record source identity
         id: sha_assert
