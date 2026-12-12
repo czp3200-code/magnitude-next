@@ -474,12 +474,12 @@ impl DriverError {
     }
 
     /// Whether a failed completion query proves that this context can no
-    /// longer execute its queued work. `CUDA_ERROR_DEVICE_UNAVAILABLE` (46)
-    /// is deliberately excluded: an exclusive-process device may become
-    /// available again, so that error alone does not retire an in-flight
-    /// resource permit.
+    /// longer execute its queued work. Invalid/destroyed context handles (201,
+    /// 709) are terminal here because the query first makes this context
+    /// current. `CUDA_ERROR_DEVICE_UNAVAILABLE` (46) is deliberately excluded:
+    /// an exclusive-process device may become available again.
     pub(crate) fn is_terminal_device_loss(&self) -> bool {
-        self.is_device_loss() && !self.is_busy()
+        !self.is_busy() && (self.is_device_loss() || matches!(self.code, 201 | 709))
     }
 
     /// Classify a completion query without treating an arbitrary driver
@@ -4459,7 +4459,7 @@ mod event_query_classification_tests {
     fn completion_query_distinguishes_pending_terminal_loss_and_unknown_errors() {
         assert_eq!(DriverError::classify_event_query(Ok(true)), EventQueryState::Complete);
         assert_eq!(DriverError::classify_event_query(Ok(false)), EventQueryState::Pending);
-        for code in [4, 214, 700, 702, 710, 714, 715, 716, 717, 718, 719] {
+        for code in [4, 201, 214, 700, 702, 709, 710, 714, 715, 716, 717, 718, 719] {
             assert_eq!(
                 DriverError::classify_event_query(Err(error(code))),
                 EventQueryState::DeviceLost,
