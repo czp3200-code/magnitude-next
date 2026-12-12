@@ -565,7 +565,7 @@ impl Drop for TransferQueue {
     /// waited for (the context is lost) the word is never freed: a write
     /// may still reach it.
     fn drop(&mut self) {
-        if self.stream.synchronize().is_ok() {
+        if self.stream.synchronize_direct().is_ok() {
             // SAFETY: dropped once, here; the stream writes it no more.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.done) };
         }
