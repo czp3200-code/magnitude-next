@@ -3286,10 +3286,6 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
     /// (the lock-order cycle between `HostWord::wait`, a driver call, and
     /// CUDA's `cuLaunchHostFunc` callback) must not deadlock.
     #[test]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a test starts threads of its own"
-    )]
     fn wake_notify_does_not_deadlock_with_a_locking_wait_predicate() {
         use std::sync::atomic::AtomicBool;
         use std::sync::mpsc;
@@ -3301,24 +3297,34 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
         let done = Arc::new(AtomicBool::new(false));
 
         let holder = other.lock().unwrap();
+        let (waiter_tx, waiter_rx) = mpsc::sync_channel(1);
         let waiter = {
             let wake = Arc::clone(&wake);
             let other = Arc::clone(&other);
             let in_reached = Arc::clone(&in_reached);
             let done = Arc::clone(&done);
-            std::thread::spawn(move || {
-                wake.wait(
-                    || {
-                        in_reached.store(true, Ordering::Release);
-                        let _guard = other.lock().unwrap();
-                        done.load(Ordering::Acquire)
-                    },
-                    Duration::from_secs(2),
-                )
+            seismic_threads::spawn("wake-predicate-waiter", move || {
+                let outcome = seismic_threads::recoverable(|| {
+                    wake.wait(
+                        || {
+                            in_reached.store(true, Ordering::Release);
+                            let _guard = other.lock().unwrap();
+                            done.load(Ordering::Acquire)
+                        },
+                        Duration::from_secs(2),
+                    )
+                });
+                let _ = waiter_tx.send(outcome);
             })
+            .expect("Wake predicate waiter must start")
         };
 
+        let start_deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !in_reached.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < start_deadline,
+                "Wake predicate waiter did not enter its predicate"
+            );
             std::thread::yield_now();
         }
         // Simulate CUDA's `cuLaunchHostFunc` callback running `Wake::notify`
@@ -3327,18 +3333,28 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
         let (tx, rx) = mpsc::sync_channel(1);
         let notifier = {
             let wake = Arc::clone(&wake);
-            std::thread::spawn(move || {
-                wake.notify();
-                let _ = tx.send(());
+            seismic_threads::spawn("wake-notifier", move || {
+                let outcome = seismic_threads::recoverable(|| wake.notify());
+                let _ = tx.send(outcome);
             })
+            .expect("Wake notifier must start")
         };
-        rx.recv_timeout(Duration::from_secs(2))
+        let notifier_outcome = rx
+            .recv_timeout(Duration::from_secs(2))
             .expect("Wake::notify deadlocked behind Wake::wait's predicate");
-        notifier.join().unwrap();
+        notifier.join().expect("Wake notifier must not panic outside recoverable");
+        notifier_outcome.unwrap_or_else(|panic| panic.resume());
 
         done.store(true, Ordering::Release);
         drop(holder);
-        assert!(waiter.join().unwrap(), "waiter should observe done == true");
+        let waiter_outcome = waiter_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Wake predicate waiter did not finish within its bound");
+        waiter.join().expect("Wake waiter must not panic outside recoverable");
+        assert!(
+            waiter_outcome.unwrap_or_else(|panic| panic.resume()),
+            "waiter should observe done == true"
+        );
     }
 
     #[test]
@@ -4088,7 +4104,12 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         let module_t = std::sync::Arc::clone(&module);
         let wt_t = word_table.clone();
 
-        let reactor = std::thread::spawn(move || -> Result<(), String> {
+        // Construct the producer batch before starting the reactor: if batch
+        // construction fails, no background thread has been started yet.
+        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
+        let (reactor_done_tx, reactor_done_rx) = std::sync::mpsc::sync_channel(1);
+        let reactor = seismic_threads::spawn("p3-queued-64-host-gated-reactor", move || {
+            let outcome = seismic_threads::recoverable(|| -> Result<(), String> {
             struct ReleaseGates {
                 land: std::sync::Arc<HostWord>,
                 file: std::sync::Arc<HostWord>,
@@ -4144,19 +4165,34 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
                 }
             }
             Ok(())
-        });
+            });
+            let _ = reactor_done_tx.send(());
+            outcome
+        })
+        .expect("P3 reactor thread must start");
 
-        let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
-        // Producer-side RAII guard declared AFTER `batch` so it drops BEFORE
-        // `batch`'s `BatchFence::drop`: if any replay panics before `gi == 16`
-        // sets `ready`, unwinding releases both gates and signals `ready` so
-        // `BatchFence::drop`'s stream sync cannot deadlock against the reactor.
+        // This guard is declared after `batch`, so it releases the gates,
+        // signals the reactor and boundedly joins it before BatchFence drops.
+        // If the reactor cannot finish within the bound, its handle is detached;
+        // its Arc-owned resources remain valid until that worker exits.
         struct ReleaseProducer {
             ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
             land: std::sync::Arc<HostWord>,
             file: std::sync::Arc<HostWord>,
             final_gen: u32,
+            reactor: Option<std::thread::JoinHandle<Result<Result<(), String>, seismic_threads::Panic>>>,
+            reactor_done_rx: std::sync::mpsc::Receiver<()>,
             armed: bool,
+        }
+        impl ReleaseProducer {
+            fn take_reactor(
+                &mut self,
+            ) -> std::thread::JoinHandle<Result<Result<(), String>, seismic_threads::Panic>> {
+                self.reactor.take().expect("P3 reactor handle is present")
+            }
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
         }
         impl Drop for ReleaseProducer {
             fn drop(&mut self) {
@@ -4165,6 +4201,17 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
                     self.file.store(self.final_gen);
                     self.ready.store(true, std::sync::atomic::Ordering::Release);
                 }
+                if let Some(reactor) = self.reactor.take() {
+                    if self
+                        .reactor_done_rx
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .is_ok()
+                    {
+                        let _ = reactor.join();
+                    } else {
+                        drop(reactor);
+                    }
+                }
             }
         }
         let mut producer_guard = ReleaseProducer {
@@ -4172,6 +4219,8 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
             land: std::sync::Arc::clone(&land_gate),
             file: std::sync::Arc::clone(&file_gate),
             final_gen: GRAPHS as u32,
+            reactor: Some(reactor),
+            reactor_done_rx,
             armed: true,
         };
         for (gi, g) in graphs.iter().enumerate() {
@@ -4183,12 +4232,17 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
             batch.replay(g).unwrap();
         }
         let submission = batch.commit().unwrap();
-        producer_guard.armed = false;
+        producer_guard.disarm();
+        let reactor = producer_guard.take_reactor();
         match reactor.join() {
-            Ok(Ok(())) => submission.finish().unwrap(),
-            Ok(Err(err)) => {
+            Ok(Ok(Ok(()))) => submission.finish().unwrap(),
+            Ok(Ok(Err(err))) => {
                 let _ = submission.finish();
                 panic!("{err}");
+            }
+            Ok(Err(panic)) => {
+                let _ = submission.finish();
+                panic.resume();
             }
             Err(payload) => {
                 let _ = submission.finish();
