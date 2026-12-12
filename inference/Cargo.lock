@@ -4357,6 +4357,7 @@ dependencies = [
  "seismic-lang",
  "seismic-memory",
  "seismic-native-target",
+ "seismic-threads",
  "seismic-topology",
  "sha2 0.11.0",
  "tracing",

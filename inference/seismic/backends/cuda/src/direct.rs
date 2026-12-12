@@ -4441,38 +4441,41 @@ mod whole_step_issuance_tests {
         let inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let worker_inject_panic = Arc::clone(&inject_panic);
 
-        let worker = std::thread::spawn(move || {
-            let panic_result = catch_unwind(AssertUnwindSafe(|| {
-                let host = host_gated.then(|| {
-                    P2Sentinel::new(1, &worker_drops, &worker_quarantines)
-                });
-                let done = host_gated.then(|| {
-                    P2Sentinel::new(3, &worker_drops, &worker_quarantines)
-                });
-                let _guard = BackendIssuedResources::new(
-                    &worker_issuance,
-                    P2Sentinel::new(0, &worker_drops, &worker_quarantines),
-                    host,
-                    P2Sentinel::new(2, &worker_drops, &worker_quarantines),
-                    done,
-                );
-                // The second participant releases this barrier only after the
-                // guard owns every resource. The panic is therefore injected
-                // deterministically before mark_submitting_unknown().
-                worker_barrier.wait();
-                if worker_inject_panic.load(Ordering::SeqCst) {
-                    panic!("P2 deterministic panic before submission-state transition");
-                }
-                if worker_issuance.mark_submitting_unknown() {
-                    worker_launch_calls.fetch_add(1, Ordering::SeqCst);
-                    worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
-                }
-            }));
-            assert!(panic_result.is_err());
-        });
+        let worker = seismic_threads::spawn("p2-prepared-unwind-worker", move || {
+            seismic_threads::recoverable(|| {
+                let panic_result = catch_unwind(AssertUnwindSafe(|| {
+                    let host = host_gated.then(|| {
+                        P2Sentinel::new(1, &worker_drops, &worker_quarantines)
+                    });
+                    let done = host_gated.then(|| {
+                        P2Sentinel::new(3, &worker_drops, &worker_quarantines)
+                    });
+                    let _guard = BackendIssuedResources::new(
+                        &worker_issuance,
+                        P2Sentinel::new(0, &worker_drops, &worker_quarantines),
+                        host,
+                        P2Sentinel::new(2, &worker_drops, &worker_quarantines),
+                        done,
+                    );
+                    // The second participant releases this barrier only after the
+                    // guard owns every resource. The panic is therefore injected
+                    // deterministically before mark_submitting_unknown().
+                    worker_barrier.wait();
+                    if worker_inject_panic.load(Ordering::SeqCst) {
+                        panic!("P2 deterministic panic before submission-state transition");
+                    }
+                    if worker_issuance.mark_submitting_unknown() {
+                        worker_launch_calls.fetch_add(1, Ordering::SeqCst);
+                        worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+                assert!(panic_result.is_err());
+            })
+        }).expect("P2 test worker must start");
 
         barrier.wait();
-        worker.join().expect("P2 panic worker must be caught, not escape");
+        worker.join().expect("P2 panic worker must be caught, not escape")
+            .unwrap_or_else(|panic| panic.resume());
 
         assert_eq!(issuance.phase(), WholeStepIssuancePhase::Prepared);
         assert_eq!(drops[0].load(Ordering::SeqCst), 1, "exec sentinel must drop once");
@@ -4503,16 +4506,16 @@ mod whole_step_issuance_tests {
     struct P3TestTeardown {
         stack: Arc<driver::StackGrowth>,
         continue_tx: Option<std::sync::mpsc::Sender<()>>,
-        worker: Option<std::thread::JoinHandle<()>>,
+        worker: Option<std::thread::JoinHandle<Result<(), seismic_threads::Panic>>>,
         worker_done_rx: std::sync::mpsc::Receiver<()>,
-        waiter: Option<(std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>)>,
+        waiter: Option<(std::thread::JoinHandle<Result<(), seismic_threads::Panic>>, std::sync::mpsc::Receiver<()>)>,
     }
 
     impl P3TestTeardown {
         fn new(
             stack: Arc<driver::StackGrowth>,
             continue_tx: std::sync::mpsc::Sender<()>,
-            worker: std::thread::JoinHandle<()>,
+            worker: std::thread::JoinHandle<Result<(), seismic_threads::Panic>>,
             worker_done_rx: std::sync::mpsc::Receiver<()>,
         ) -> Self {
             Self {
@@ -4523,7 +4526,11 @@ mod whole_step_issuance_tests {
                 waiter: None,
             }
         }
-        fn set_waiter(&mut self, waiter: std::thread::JoinHandle<()>, acquired_rx: std::sync::mpsc::Receiver<()>) {
+        fn set_waiter(
+            &mut self,
+            waiter: std::thread::JoinHandle<Result<(), seismic_threads::Panic>>,
+            acquired_rx: std::sync::mpsc::Receiver<()>,
+        ) {
             self.waiter = Some((waiter, acquired_rx));
         }
         fn release_worker(&mut self) {
@@ -4535,7 +4542,7 @@ mod whole_step_issuance_tests {
             // Join only after an explicit completion signal; dropping the handle
             // detaches a worker that failed to terminate within the bounded wait.
             if self.worker_done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
-                worker.join().is_ok()
+                worker.join().is_ok_and(|outcome| outcome.is_ok())
             } else {
                 drop(worker);
                 false
@@ -4559,7 +4566,7 @@ mod whole_step_issuance_tests {
                 // Never join a waiter unless its completion signal arrived. If
                 // permit retirement failed, detach instead of blocking teardown.
                 if rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
-                    waiter.join().is_ok()
+                    waiter.join().is_ok_and(|outcome| outcome.is_ok())
                 } else {
                     drop(waiter);
                     false
@@ -4599,41 +4606,43 @@ mod whole_step_issuance_tests {
         let worker_inject_panic = Arc::clone(&inject_panic);
         let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
 
-        let worker = std::thread::spawn(move || {
-            let panic_result = catch_unwind(AssertUnwindSafe(|| {
-                // This is the production HostGatedFlightGuard backed by the
-                // production StackGrowth::MemoryGate, not a test sentinel.
-                let host = if host_gated {
-                    Some(driver::StackGrowth::begin_host_gated_flight_for_test(
-                        &worker_stack,
-                    ))
-                } else {
-                    None
-                };
-                let done = host_gated.then(|| {
-                    P2Sentinel::new(3, &worker_drops, &worker_quarantines)
-                });
-                let _guard = BackendIssuedResources::new(
-                    &worker_issuance,
-                    P2Sentinel::new(0, &worker_drops, &worker_quarantines),
-                    host,
-                    P2Sentinel::new(2, &worker_drops, &worker_quarantines),
-                    done,
-                );
-                worker_ready_tx.send(()).expect("test coordinator remains alive");
-                worker_continue_rx.recv().expect("test teardown releases worker rendezvous");
-                assert!(worker_issuance.mark_submitting_unknown());
-                // Inject immediately after the conservative transition and
-                // before any graph launch call can occur.
-                if worker_inject_panic.load(Ordering::SeqCst) {
-                    panic!("P3 deterministic panic after SubmittingUnknown transition");
-                }
-                worker_launch_calls.fetch_add(1, Ordering::SeqCst);
-                worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
-            }));
-            assert!(panic_result.is_err());
-            let _ = worker_done_tx.send(());
-        });
+        let worker = seismic_threads::spawn("p3-submitting-unknown-worker", move || {
+            seismic_threads::recoverable(|| {
+                let panic_result = catch_unwind(AssertUnwindSafe(|| {
+                    // This is the production HostGatedFlightGuard backed by the
+                    // production StackGrowth::MemoryGate, not a test sentinel.
+                    let host = if host_gated {
+                        Some(driver::StackGrowth::begin_host_gated_flight_for_test(
+                            &worker_stack,
+                        ))
+                    } else {
+                        None
+                    };
+                    let done = host_gated.then(|| {
+                        P2Sentinel::new(3, &worker_drops, &worker_quarantines)
+                    });
+                    let _guard = BackendIssuedResources::new(
+                        &worker_issuance,
+                        P2Sentinel::new(0, &worker_drops, &worker_quarantines),
+                        host,
+                        P2Sentinel::new(2, &worker_drops, &worker_quarantines),
+                        done,
+                    );
+                    worker_ready_tx.send(()).expect("test coordinator remains alive");
+                    worker_continue_rx.recv().expect("test teardown releases worker rendezvous");
+                    assert!(worker_issuance.mark_submitting_unknown());
+                    // Inject immediately after the conservative transition and
+                    // before any graph launch call can occur.
+                    if worker_inject_panic.load(Ordering::SeqCst) {
+                        panic!("P3 deterministic panic after SubmittingUnknown transition");
+                    }
+                    worker_launch_calls.fetch_add(1, Ordering::SeqCst);
+                    worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
+                }));
+                assert!(panic_result.is_err());
+                let _ = worker_done_tx.send(());
+            })
+        }).expect("P3 test worker must start");
 
         let mut teardown = P3TestTeardown::new(
             Arc::clone(&stack),
@@ -4653,11 +4662,13 @@ mod whole_step_issuance_tests {
             let waiter_stack = Arc::clone(&stack);
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-            let waiter_thread = std::thread::spawn(move || {
-                started_tx.send(()).expect("test coordinator remains alive");
-                let _changing = waiter_stack.changing_memory_for_test();
-                acquired_tx.send(()).expect("test coordinator remains alive");
-            });
+            let waiter_thread = seismic_threads::spawn("p3-memory-gate-waiter", move || {
+                seismic_threads::recoverable(|| {
+                    started_tx.send(()).expect("test coordinator remains alive");
+                    let _changing = waiter_stack.changing_memory_for_test();
+                    acquired_tx.send(()).expect("test coordinator remains alive");
+                })
+            }).expect("P3 waiter thread must start");
             teardown.set_waiter(waiter_thread, acquired_rx);
             started_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
