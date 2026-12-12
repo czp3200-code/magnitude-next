@@ -126,3 +126,56 @@ The existing design correctly fails closed for resource release: an unknown even
 ### Execution environment limitation
 
 The connected GitHub interface permits source inspection and repository writes, but this session has no working local checkout/build runner: a direct repository clone failed because the execution environment could not resolve `github.com`. The project instructions require compile/test evidence before landing inference changes. Therefore no uncompiled production patch will be pushed merely to satisfy a commit count. The next implementation step requires a working project checkout or an equivalent repository-connected build runner; then implement the typed fault/poll-outside-lock state machine, update every listed call site, and run the narrow CUDA crate checks before committing.
+
+
+
+## 2026-12-12 — MemoryGate source revalidation at 8fb707a
+
+### Verified remote baseline
+
+- Repository: `czp3200-code/magnitude-next`.
+- Repair branch: `fix/p3-reactor-teardown-lifecycle`.
+- Branch HEAD: `8fb707a153cef539770facbdd0d486580c0933d1` (GitHub branch ref and recursive tree both resolve to this SHA).
+- The HEAD commit changes only this progress ledger; no production source has been changed in this round.
+- Frozen audit commit `96a0881410e47d3c5573d8ed1cc0d2140c4f6f69` and target baseline `07b8ece2003e08751be27d991d5c769d874ee8c2` remain untouched.
+
+### Current source evidence at exact HEAD 8fb707a153cef539770facbdd0d486580c0933d1
+
+1. `inference/seismic/backends/cuda/src/driver.rs`
+   - `DeferredFlightDone` remains `Box<dyn Fn() -> bool + Send>`; `MemoryGateState` has no persistent fault/error field or explicit quarantine collection.
+   - `MemoryGate::prune_deferred_locked` still invokes each completion predicate while the gate state mutex is held. The bool result cannot preserve the original `DriverError` or distinguish Pending from UnknownError.
+   - `HostGatedFlightGuard::release_when` still stores that bool closure and immediately prunes under the same lock.
+   - `classify_event_query` does distinguish Complete, Pending, DeviceLost, and UnknownError, but `event_query_terminal` reduces this to a bool and treats only Complete/DeviceLost as terminal. The UnknownError payload is discarded by the completion callback interface.
+   - `Context::changing_memory` still has no fault exit: with deferred flights it polls on a 200-microsecond timeout; with an unreleased permit and no deferred predicate it waits indefinitely.
+   - `Context::begin_host_gated_flight` likewise waits without checking a persistent fault. The test-only `release_one_forgotten_flight_for_test` exists specifically to release an intentionally leaked permit during teardown.
+
+2. `inference/seismic/backends/cuda/src/direct.rs`
+   - `BackendIssuedResources::drop` still quarantines the graph executable and calls `mem::forget` for host-gated permit and event owners in SubmittingUnknown / IssuedUnfenced / FencedInFlight states. It does not mark MemoryGate faulted or wake waiters with the originating failure.
+   - The CPU-only SubmittingUnknown integration test still asserts that the real `changing_memory` waiter remains blocked after unwind; test teardown later releases the retained permit. This proves resource retention, not fail-fast behavior.
+   - Event-backed release paths still pass bool-returning `event_query_terminal(done.query())` predicates to `release_when`; the typed driver error is not propagated into MemoryGate.
+
+3. `inference/seismic/backends/cuda/src/executor.rs`
+   - Device's `begin_host_gated_flight` and `drain_host_gated_flights` wrappers remain infallible and cannot expose a persistent MemoryGate fault.
+   - EventPool's active-flight protection remains conservative, but does not provide the required fault propagation.
+
+4. Repository build instructions
+   - Root `AGENTS.md` requires narrow, decision-driven checks and denied Clippy lints must remain satisfied.
+   - `inference/AGENTS.md` requires `mrig check` / Clippy acceptance before landing inference changes and prohibits bypassing the prescribed check discipline.
+   - CUDA crate manifest is `inference/seismic/backends/cuda/Cargo.toml`; workspace manifest is `inference/Cargo.toml`. A CPU-only focused test path must be selected from the actual test names once a runnable checkout exists.
+
+### Round result
+
+- Task 1 — source revalidation of MemoryGate, uncertain-submission Drop, Device API and existing CPU-only regression expectation at the exact current HEAD: COMPLETE. The prior gap remains present; no claim of repair is made.
+- Task 2 — executable workspace/build environment: BLOCKED. A shallow clone of the exact repair branch was attempted from the session runner, but failed before checkout because DNS resolution for `github.com` failed (`Could not resolve host: github.com`). No local checkout, Rust build, or test was therefore available. GitHub's source API is sufficient for inspection but is not a compiler/test runner.
+- Production code changes: NONE.
+- Production repair commit: NONE.
+- Exact-SHA cloud CI: GitHub Actions lookups for both `push` and `pull_request` events on `8fb707a153cef539770facbdd0d486580c0933d1` returned zero workflow runs. No PR was found for the repair branch. This is NOT a CI pass and no prior SHA's CI is being reused.
+- P3: NOT COMPLETE.
+
+### Next handoff
+
+1. Obtain a working repository checkout/build runner pinned to `8fb707a153cef539770facbdd0d486580c0933d1`; do not move or reset the repair branch.
+2. Implement the smallest coherent persistent typed-fault state, preserve the first original `DriverError` and flight identity, and move event polling outside the MemoryGate mutex with single-poller/reconciliation ownership.
+3. Integrate faulting into the production uncertain-submission quarantine seam while retaining unsafe permits/events/executables; make fallible entrants fail fast and make Drop paths non-panicking and fail-safe.
+4. Replace the blocked-waiter CPU-only expectation with bounded error-delivery, original-error, no-drop/quarantine and lock-not-held-during-poll tests.
+5. Only after narrow compile/tests and denied Clippy pass, create an independent production repair commit, then verify cloud CI against that exact new SHA and append the evidence here.
