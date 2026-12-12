@@ -5,10 +5,12 @@ on:
     branches:
       - production/phase-a2-dual-guard
       - audit/phase-a2-1-panic-matrix-daa0be
+      - fix/p3-reactor-teardown-lifecycle
   pull_request:
     branches:
       - production/phase-a2-dual-guard
       - audit/phase-a2-1-panic-matrix-daa0be
+      - fix/p3-reactor-teardown-lifecycle
 
 permissions:
   contents: read
