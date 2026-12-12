@@ -2531,7 +2531,7 @@ impl DirectBatch {
             unblocked.record(&self.stream).map_err(submission)?;
             self.stream.flush_submission().map_err(submission)?;
             if let Some(guard) = self.host_gated.take() {
-                guard.release_when(move || driver::DriverError::event_query_terminal(unblocked.query()));
+                guard.release_when(move || driver::DriverError::classify_event_query(unblocked.query()));
             }
         } else {
             self.stream.flush_submission().map_err(submission)?;
@@ -2750,7 +2750,7 @@ impl DirectBatch {
             // ahead of `DirectBatch::commit()`.
             self.stream.flush_submission().map_err(submission)?;
             if let Some(guard) = self.host_gated.take() {
-                guard.release_when(move || driver::DriverError::event_query_terminal(done.query()));
+                guard.release_when(move || driver::DriverError::classify_event_query(done.query()));
             }
         } else if is_host_gated {
             self.stream.flush_submission().map_err(submission)?;
@@ -2899,7 +2899,7 @@ impl DirectBatch {
         if issued.host_gated.is_some() {
             let guard = issued.host_gated.take().expect("host-gated guard");
             let done = issued.done_event.take().expect("host-gated done event");
-            guard.release_when(move || driver::DriverError::event_query_terminal(done.query()));
+            guard.release_when(move || driver::DriverError::classify_event_query(done.query()));
         }
         // Publish the fence before transferring the event out of the guard.
         // If this transition fails, BackendIssuedGuard still owns the event and
@@ -2975,7 +2975,7 @@ impl DirectBatch {
             Ok((end, done)) => {
                 fence.disarm();
                 if let (Some(guard), Some(done)) = (host_gated, done) {
-                    guard.release_when(move || driver::DriverError::event_query_terminal(done.query()));
+                    guard.release_when(move || driver::DriverError::classify_event_query(done.query()));
                 }
                 Ok(DirectSubmission {
                     pool,

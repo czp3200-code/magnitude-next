@@ -22,7 +22,32 @@ use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-type DeferredFlightDone = Box<dyn Fn() -> bool + Send>;
+pub(crate) type HostGatedFlightId = u64;
+
+/// The complete outcome of polling one deferred host-gated flight. Unlike a
+/// boolean terminal predicate, this preserves the original CUDA error for
+/// both terminal device loss and errors whose completion state is unknown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EventQueryOutcome {
+    Complete,
+    Pending,
+    DeviceLost(DriverError),
+    UnknownError(DriverError),
+}
+
+/// The first persistent MemoryGate fault. `flight_id` is stable for the
+/// lifetime of the gate, so later entrants can identify the exact flight
+/// whose completion could not be proven.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryGateFault {
+    pub(crate) flight_id: HostGatedFlightId,
+    pub(crate) error: DriverError,
+}
+
+struct DeferredFlight {
+    id: HostGatedFlightId,
+    poll: Box<dyn FnMut() -> EventQueryOutcome + Send>,
+}
 
 #[derive(Default)]
 struct MemoryGateState {
@@ -39,7 +64,14 @@ struct MemoryGateState {
     /// drained lock-free via `cuEventQuery` instead of `cuLaunchHostFunc`
     /// (which takes the CUDA driver's context write-lock and can deadlock
     /// against parked `WAIT_VALUE_32` graphs on WDDM).
-    deferred_flights: VecDeque<DeferredFlightDone>,
+    deferred_flights: VecDeque<DeferredFlight>,
+    /// Flights whose completion owner must be retained because polling
+    /// returned an unknown error. They are never polled or dropped again;
+    /// their active-flight accounting deliberately remains nonzero.
+    quarantined_flights: Vec<DeferredFlight>,
+    /// First unknown-completion fault, retained for the gate's lifetime.
+    fault: Option<MemoryGateFault>,
+    next_flight_id: HostGatedFlightId,
     /// Threads waiting to enter `Context::changing_memory()`.
     changing_memory_waiting: u32,
     /// True while a thread holds `Context::changing_memory()`.
@@ -66,27 +98,42 @@ impl MemoryGate {
     /// Pop any completed `deferred_flights`, updating `active_host_gated` and
     /// returning the completed closures so callers drop them OUTSIDE
     /// `self.state` (avoiding re-entering `MemoryGate` from `PooledEvent::drop`).
-    fn prune_deferred_locked(&self, state: &mut MemoryGateState) -> Vec<DeferredFlightDone> {
+    fn prune_deferred_locked(&self, state: &mut MemoryGateState) -> Vec<DeferredFlight> {
         if state.deferred_flights.is_empty() {
             return Vec::new();
         }
         let mut done = Vec::new();
         let mut remaining = VecDeque::with_capacity(state.deferred_flights.len());
-        while let Some(pred) = state.deferred_flights.pop_front() {
-            if pred() {
-                done.push(pred);
-            } else {
-                remaining.push_back(pred);
+        let mut faulted = false;
+        while let Some(mut flight) = state.deferred_flights.pop_front() {
+            match (flight.poll)() {
+                EventQueryOutcome::Complete | EventQueryOutcome::DeviceLost(_) => {
+                    done.push(flight);
+                }
+                EventQueryOutcome::Pending => remaining.push_back(flight),
+                EventQueryOutcome::UnknownError(error) => {
+                    if state.fault.is_none() {
+                        state.fault = Some(MemoryGateFault {
+                            flight_id: flight.id,
+                            error,
+                        });
+                    }
+                    state.quarantined_flights.push(flight);
+                    faulted = true;
+                }
             }
         }
         state.deferred_flights = remaining;
         if !done.is_empty() {
-            state.active_host_gated = state.active_host_gated.saturating_sub(done.len() as u32);
+            state.active_host_gated = state
+                .active_host_gated
+                .checked_sub(done.len() as u32)
+                .expect("deferred flight retirement cannot exceed active flights");
             self.active_host_gated
                 .store(state.active_host_gated, AtomicOrdering::Release);
-            if state.active_host_gated == 0 && state.changing_memory_waiting > 0 {
-                self.changed.notify_all();
-            }
+        }
+        if faulted || (state.active_host_gated == 0 && state.changing_memory_waiting > 0) {
+            self.changed.notify_all();
         }
         done
     }
@@ -115,15 +162,20 @@ impl Drop for ChangingMemoryGuard<'_> {
 /// signaled or self-gated, preventing `libcuda.so` context-lock deadlocks.
 pub struct HostGatedFlightGuard {
     stack: Arc<StackGrowth>,
+    id: HostGatedFlightId,
     owner: std::thread::ThreadId,
     released: bool,
 }
 
 impl HostGatedFlightGuard {
     /// Transfer this flight permit to `MemoryGate` to be retired automatically
-    /// once `done()` returns `true` (e.g. a recorded `PooledEvent::query()`),
-    /// eliminating `cuLaunchHostFunc` from the decode hot path.
-    pub(crate) fn release_when(mut self, done: impl Fn() -> bool + Send + 'static) {
+    /// once `poll()` proves completion (or terminal device loss), eliminating
+    /// `cuLaunchHostFunc` from the decode hot path. An unknown poll error is
+    /// retained with this flight's identity and quarantines the poll owner.
+    pub(crate) fn release_when(
+        mut self,
+        poll: impl FnMut() -> EventQueryOutcome + Send + 'static,
+    ) {
         self.released = true;
         let gate = &self.stack.memory_gate;
         let retired = {
@@ -132,7 +184,10 @@ impl HostGatedFlightGuard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
-            state.deferred_flights.push_back(Box::new(done));
+            state.deferred_flights.push_back(DeferredFlight {
+                id: self.id,
+                poll: Box::new(poll),
+            });
             let retired = gate.prune_deferred_locked(&mut state);
             // Wake any `changing_memory()` waiter that entered indefinite
             // `wait()` while `deferred_flights` was empty so it transitions to
@@ -486,32 +541,18 @@ impl DriverError {
 
     /// Classify a completion query without treating an arbitrary driver
     /// error as proof that asynchronous work has stopped.
-    pub(crate) fn classify_event_query(result: Result<bool, DriverError>) -> EventQueryState {
+    pub(crate) fn classify_event_query(
+        result: Result<bool, DriverError>,
+    ) -> EventQueryOutcome {
         match result {
-            Ok(true) => EventQueryState::Complete,
-            Ok(false) => EventQueryState::Pending,
-            Err(error) if error.is_terminal_device_loss() => EventQueryState::DeviceLost,
-            Err(_) => EventQueryState::UnknownError,
+            Ok(true) => EventQueryOutcome::Complete,
+            Ok(false) => EventQueryOutcome::Pending,
+            Err(error) if error.is_terminal_device_loss() => {
+                EventQueryOutcome::DeviceLost(error)
+            }
+            Err(error) => EventQueryOutcome::UnknownError(error),
         }
     }
-
-    /// A completion predicate for host-gated permits: completed work and a
-    /// terminally lost context are both safe to retire; unknown errors fail
-    /// closed and keep the permit/resources quarantined.
-    pub(crate) fn event_query_terminal(result: Result<bool, DriverError>) -> bool {
-        matches!(
-            Self::classify_event_query(result),
-            EventQueryState::Complete | EventQueryState::DeviceLost
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EventQueryState {
-    Complete,
-    Pending,
-    DeviceLost,
-    UnknownError,
 }
 
 impl fmt::Display for DriverError {
@@ -1243,15 +1284,21 @@ impl StackGrowth {
                     .expect("a device's driver memory gate lock is never poisoned");
             }
             let pruned = gate.prune_deferred_locked(&mut state);
+            let id = state.next_flight_id;
+            state.next_flight_id = state
+                .next_flight_id
+                .checked_add(1)
+                .expect("host-gated flight identity cannot overflow");
             state.active_host_gated += 1;
             state.unreleased_owners.push(me);
             gate.active_host_gated
                 .store(state.active_host_gated, AtomicOrdering::Release);
-            pruned
+            (pruned, id)
         };
-        drop(retired);
+        drop(retired.0);
         HostGatedFlightGuard {
             stack: Arc::clone(self),
+            id: retired.1,
             owner: me,
             released: false,
         }
@@ -4337,7 +4384,13 @@ mod tests {
         // then simulate flight 0 completing shortly after the submitting thread
         // calls `begin_host_gated_flight()` for flight 1.
         let pred_flag = Arc::clone(&flight0_done);
-        guard0.release_when(move || pred_flag.load(AtomicOrdering::Acquire));
+        guard0.release_when(move || {
+            if pred_flag.load(AtomicOrdering::Acquire) {
+                EventQueryOutcome::Complete
+            } else {
+                EventQueryOutcome::Pending
+            }
+        });
 
         let completer_flag = Arc::clone(&flight0_done);
         let completer = std::thread::spawn(move || {
@@ -4428,6 +4481,58 @@ mod tests {
     }
 
     #[test]
+    fn memory_gate_unknown_poll_error_preserves_cause_and_quarantines_owner() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropSentinel(Arc<AtomicUsize>);
+        impl Drop for DropSentinel {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }
+
+        let stack = Arc::new(StackGrowth::default());
+        let guard = StackGrowth::begin_host_gated_flight(&stack);
+        let flight_id = guard.id;
+        let drops = Arc::new(AtomicUsize::new(0));
+        let sentinel = DropSentinel(Arc::clone(&drops));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let poll_count = Arc::clone(&polls);
+        guard.release_when(move || {
+            let _retained_owner = &sentinel;
+            poll_count.fetch_add(1, AtomicOrdering::SeqCst);
+            EventQueryOutcome::UnknownError(DriverError {
+                operation: "event query",
+                code: 999,
+                description: "synthetic unknown completion".into(),
+            })
+        });
+
+        assert_eq!(polls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(drops.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            1,
+            "unknown completion must keep active-flight accounting nonzero"
+        );
+        let state = stack.memory_gate.state.lock().unwrap();
+        assert!(state.deferred_flights.is_empty());
+        assert_eq!(state.quarantined_flights.len(), 1);
+        assert_eq!(state.quarantined_flights[0].id, flight_id);
+        assert_eq!(
+            state.fault,
+            Some(MemoryGateFault {
+                flight_id,
+                error: DriverError {
+                    operation: "event query",
+                    code: 999,
+                    description: "synthetic unknown completion".into(),
+                },
+            })
+        );
+    }
+
+    #[test]
     fn memory_gate_forgetting_host_gated_guard_keeps_flight_count_positive() {
         let stack = Arc::new(StackGrowth::default());
         let g1 = StackGrowth::begin_host_gated_flight(&stack);
@@ -4459,23 +4564,27 @@ mod event_query_classification_tests {
 
     #[test]
     fn completion_query_distinguishes_pending_terminal_loss_and_unknown_errors() {
-        assert_eq!(DriverError::classify_event_query(Ok(true)), EventQueryState::Complete);
-        assert_eq!(DriverError::classify_event_query(Ok(false)), EventQueryState::Pending);
+        assert_eq!(
+            DriverError::classify_event_query(Ok(true)),
+            EventQueryOutcome::Complete
+        );
+        assert_eq!(
+            DriverError::classify_event_query(Ok(false)),
+            EventQueryOutcome::Pending
+        );
         for code in [4, 201, 214, 226, 700, 702, 709, 710, 714, 715, 716, 717, 718, 719, 721, 810, 911] {
             assert_eq!(
                 DriverError::classify_event_query(Err(error(code))),
-                EventQueryState::DeviceLost,
-                "terminal device-loss code {code} must retire the flight"
+                EventQueryOutcome::DeviceLost(error(code)),
+                "terminal device-loss code {code} must retire the flight with its cause"
             );
-            assert!(DriverError::event_query_terminal(Err(error(code))));
         }
         for code in [2, 46, 999] {
             assert_eq!(
                 DriverError::classify_event_query(Err(error(code))),
-                EventQueryState::UnknownError,
-                "non-terminal or unknown error {code} must fail closed"
+                EventQueryOutcome::UnknownError(error(code)),
+                "non-terminal or unknown error {code} must fail closed with its cause"
             );
-            assert!(!DriverError::event_query_terminal(Err(error(code))));
         }
     }
 }

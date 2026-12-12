@@ -64,7 +64,7 @@ const PREWARM_SYNC_EVENTS: usize = 256;
 const PREWARM_STREAM_SYNC_EVENTS: usize = 256;
 
 /// Classifies a stream-sync event before pooling or retiring its handle.
-fn stream_event_state(event: &Event) -> crate::driver::EventQueryState {
+fn stream_event_state(event: &Event) -> crate::driver::EventQueryOutcome {
     crate::driver::DriverError::classify_event_query(event.query())
 }
 
@@ -185,7 +185,7 @@ impl EventPool {
                 let mut idx = 0;
                 while idx < pool.in_flight.len() {
                     match stream_event_state(&pool.in_flight[idx]) {
-                        crate::driver::EventQueryState::Complete => {
+                        crate::driver::EventQueryOutcome::Complete => {
                             let event = pool.in_flight.swap_remove(idx);
                             if reclaimed.is_none() {
                                 reclaimed = Some(event);
@@ -195,11 +195,11 @@ impl EventPool {
                                 overflow.push(event);
                             }
                         }
-                        crate::driver::EventQueryState::DeviceLost => {
+                        crate::driver::EventQueryOutcome::DeviceLost(_) => {
                             overflow.push(pool.in_flight.swap_remove(idx));
                         }
-                        crate::driver::EventQueryState::Pending
-                        | crate::driver::EventQueryState::UnknownError => idx += 1,
+                        crate::driver::EventQueryOutcome::Pending
+                        | crate::driver::EventQueryOutcome::UnknownError(_) => idx += 1,
                     }
                 }
             }
@@ -256,17 +256,17 @@ impl EventPool {
                 .lock()
                 .expect("CUDA stream-sync event pool lock");
             match state {
-                crate::driver::EventQueryState::Pending
-                | crate::driver::EventQueryState::UnknownError => {
+                crate::driver::EventQueryOutcome::Pending
+                | crate::driver::EventQueryOutcome::UnknownError(_) => {
                     pool.in_flight.push(event);
                     None
                 }
-                crate::driver::EventQueryState::Complete if pool.ready.len() < MAX_POOLED_EVENTS => {
+                crate::driver::EventQueryOutcome::Complete if pool.ready.len() < MAX_POOLED_EVENTS => {
                     pool.ready.push(event);
                     None
                 }
-                crate::driver::EventQueryState::Complete
-                | crate::driver::EventQueryState::DeviceLost => Some(event),
+                crate::driver::EventQueryOutcome::Complete
+                | crate::driver::EventQueryOutcome::DeviceLost(_) => Some(event),
             }
         };
         if let Some(event) = overflow {
