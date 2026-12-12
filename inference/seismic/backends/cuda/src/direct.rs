@@ -3414,8 +3414,31 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
             assert!(std::time::Instant::now() < deadline, "all Wake waiters must start");
             std::thread::yield_now();
         }
-        // Notifications without a true predicate must not complete any waiter.
-        for _ in 0..4 { wake.notify(); }
+        // Concurrent notifications without a true predicate must not complete
+        // waiters; every generation increment must be serialized without loss.
+        const NOTIFIERS: usize = 4;
+        const NOTIFICATIONS_PER_NOTIFIER: usize = 64;
+        let mut notifiers = Vec::with_capacity(NOTIFIERS);
+        for _ in 0..NOTIFIERS {
+            let wake = Arc::clone(&wake);
+            notifiers.push(
+                seismic_threads::spawn("wake-concurrent-notifier", move || {
+                    for _ in 0..NOTIFICATIONS_PER_NOTIFIER {
+                        wake.notify();
+                    }
+                })
+                .expect("Wake notifier must start"),
+            );
+        }
+        for notifier in notifiers {
+            notifier.join().expect("Wake notifier must not panic outside recoverable")
+                .unwrap_or_else(|panic| panic.resume());
+        }
+        assert_eq!(
+            *wake.generation.lock().expect("Wake generation lock"),
+            (NOTIFIERS * NOTIFICATIONS_PER_NOTIFIER) as u64
+        );
+        assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
         reached.store(true, Ordering::Release);
         wake.notify();
         for _ in 0..WAITERS {
