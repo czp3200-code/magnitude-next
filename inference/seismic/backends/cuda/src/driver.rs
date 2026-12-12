@@ -472,6 +472,44 @@ impl DriverError {
     pub fn is_busy(&self) -> bool {
         matches!(self.code, 2 | 46)
     }
+
+    /// Whether a failed completion query proves that this context can no
+    /// longer execute its queued work. `CUDA_ERROR_DEVICE_UNAVAILABLE` (46)
+    /// is deliberately excluded: an exclusive-process device may become
+    /// available again, so that error alone does not retire an in-flight
+    /// resource permit.
+    pub(crate) fn is_terminal_device_loss(&self) -> bool {
+        self.is_device_loss() && !self.is_busy()
+    }
+
+    /// Classify a completion query without treating an arbitrary driver
+    /// error as proof that asynchronous work has stopped.
+    pub(crate) fn classify_event_query(result: Result<bool, DriverError>) -> EventQueryState {
+        match result {
+            Ok(true) => EventQueryState::Complete,
+            Ok(false) => EventQueryState::Pending,
+            Err(error) if error.is_terminal_device_loss() => EventQueryState::DeviceLost,
+            Err(_) => EventQueryState::UnknownError,
+        }
+    }
+
+    /// A completion predicate for host-gated permits: completed work and a
+    /// terminally lost context are both safe to retire; unknown errors fail
+    /// closed and keep the permit/resources quarantined.
+    pub(crate) fn event_query_terminal(result: Result<bool, DriverError>) -> bool {
+        matches!(
+            Self::classify_event_query(result),
+            EventQueryState::Complete | EventQueryState::DeviceLost
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EventQueryState {
+    Complete,
+    Pending,
+    DeviceLost,
+    UnknownError,
 }
 
 impl fmt::Display for DriverError {
@@ -4406,5 +4444,26 @@ mod tests {
             stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod event_query_classification_tests {
+    use super::*;
+
+    fn error(code: i32) -> DriverError {
+        DriverError { operation: "event query", code, description: "synthetic test error".into() }
+    }
+
+    #[test]
+    fn completion_query_distinguishes_pending_terminal_loss_and_unknown_errors() {
+        assert_eq!(DriverError::classify_event_query(Ok(true)), EventQueryState::Complete);
+        assert_eq!(DriverError::classify_event_query(Ok(false)), EventQueryState::Pending);
+        assert_eq!(DriverError::classify_event_query(Err(error(4))), EventQueryState::DeviceLost);
+        assert_eq!(DriverError::classify_event_query(Err(error(46))), EventQueryState::UnknownError);
+        assert_eq!(DriverError::classify_event_query(Err(error(999))), EventQueryState::UnknownError);
+        assert!(DriverError::event_query_terminal(Err(error(4))));
+        assert!(!DriverError::event_query_terminal(Err(error(46))));
+        assert!(!DriverError::event_query_terminal(Err(error(999))));
     }
 }
