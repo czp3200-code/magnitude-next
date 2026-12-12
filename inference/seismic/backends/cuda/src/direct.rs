@@ -4164,7 +4164,7 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
                     }
                 }
                 Ok(())
-                });
+            });
             let _ = reactor_done_tx.send(());
             outcome
         })
