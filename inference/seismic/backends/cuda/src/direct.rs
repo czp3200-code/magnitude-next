@@ -4106,7 +4106,26 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         // Construct the producer batch before starting the reactor: if batch
         // construction fails, no background thread has been started yet.
         let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
-        let (reactor_done_tx, reactor_done_rx) = std::sync::mpsc::sync_channel(1);
+        // Join on a reaper thread so the test coordinator's wait is bounded.
+        // If the worker exceeds the deadline, dropping the reaper handle detaches
+        // it; the worker retains its captures until its actual exit. The caller
+        // never treats a side-channel notification as proof of thread teardown.
+        fn join_reactor_bounded<T: Send + 'static>(
+            reactor: std::thread::JoinHandle<T>,
+            timeout: std::time::Duration,
+        ) -> Option<Result<T, Box<dyn std::any::Any + Send>>> {
+            let (joined_tx, joined_rx) = std::sync::mpsc::sync_channel(1);
+            let reaper = std::thread::Builder::new()
+                .name("p3-reactor-reaper".into())
+                .spawn(move || {
+                    let _ = joined_tx.send(reactor.join());
+                })
+                .ok()?;
+            let result = joined_rx.recv_timeout(timeout).ok();
+            drop(reaper);
+            result
+        }
+
         let reactor = seismic_threads::spawn("p3-queued-64-host-gated-reactor", move || {
             let outcome = seismic_threads::recoverable(|| -> Result<(), String> {
                 struct ReleaseGates {
@@ -4165,7 +4184,6 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
                 }
                 Ok(())
             });
-            let _ = reactor_done_tx.send(());
             outcome
         })
         .expect("P3 reactor thread must start");
@@ -4180,7 +4198,6 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
             file: std::sync::Arc<HostWord>,
             final_gen: u32,
             reactor: Option<std::thread::JoinHandle<Result<Result<(), String>, seismic_threads::Panic>>>,
-            reactor_done_rx: std::sync::mpsc::Receiver<()>,
             armed: bool,
         }
         impl ReleaseProducer {
@@ -4192,24 +4209,20 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
             fn disarm(&mut self) {
                 self.armed = false;
             }
-        }
-        impl Drop for ReleaseProducer {
-            fn drop(&mut self) {
+            fn release(&mut self) {
                 if self.armed {
                     self.land.store(self.final_gen);
                     self.file.store(self.final_gen);
                     self.ready.store(true, std::sync::atomic::Ordering::Release);
+                    self.armed = false;
                 }
+            }
+        }
+        impl Drop for ReleaseProducer {
+            fn drop(&mut self) {
+                self.release();
                 if let Some(reactor) = self.reactor.take() {
-                    if self
-                        .reactor_done_rx
-                        .recv_timeout(std::time::Duration::from_secs(2))
-                        .is_ok()
-                    {
-                        let _ = reactor.join();
-                    } else {
-                        drop(reactor);
-                    }
+                    let _ = join_reactor_bounded(reactor, std::time::Duration::from_secs(2));
                 }
             }
         }
@@ -4219,7 +4232,6 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
             file: std::sync::Arc::clone(&file_gate),
             final_gen: GRAPHS as u32,
             reactor: Some(reactor),
-            reactor_done_rx,
             armed: true,
         };
         for (gi, g) in graphs.iter().enumerate() {
@@ -4231,21 +4243,28 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
             batch.replay(g).unwrap();
         }
         let submission = batch.commit().unwrap();
-        producer_guard.disarm();
         let reactor = producer_guard.take_reactor();
-        match reactor.join() {
-            Ok(Ok(Ok(()))) => submission.finish().unwrap(),
-            Ok(Ok(Err(err))) => {
+        match join_reactor_bounded(reactor, std::time::Duration::from_secs(2)) {
+            Some(Ok(Ok(Ok(())))) => {
+                producer_guard.disarm();
+                submission.finish().unwrap();
+            }
+            Some(Ok(Ok(Err(err)))) => {
                 let _ = submission.finish();
                 panic!("{err}");
             }
-            Ok(Err(panic)) => {
+            Some(Ok(Err(panic))) => {
                 let _ = submission.finish();
                 panic.resume();
             }
-            Err(payload) => {
+            Some(Err(payload)) => {
                 let _ = submission.finish();
                 std::panic::resume_unwind(payload);
+            }
+            None => {
+                producer_guard.release();
+                let _ = submission.finish();
+                panic!("P3 reactor did not exit within the bounded 2-second teardown window");
             }
         }
         for slot in 0..total_slots {
