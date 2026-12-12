@@ -4106,26 +4106,6 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         // Construct the producer batch before starting the reactor: if batch
         // construction fails, no background thread has been started yet.
         let mut batch = DirectBatch::unobserved(&device, crate::NativeStream::Compute).unwrap();
-        // Join on a reaper thread so the test coordinator's wait is bounded.
-        // If the worker exceeds the deadline, dropping the reaper handle detaches
-        // it; the worker retains its captures until its actual exit. The caller
-        // never treats a side-channel notification as proof of thread teardown.
-        fn join_reactor_bounded<T: Send + 'static>(
-            reactor: std::thread::JoinHandle<T>,
-            timeout: std::time::Duration,
-        ) -> Option<Result<T, Box<dyn std::any::Any + Send>>> {
-            let (joined_tx, joined_rx) = std::sync::mpsc::sync_channel(1);
-            let reaper = std::thread::Builder::new()
-                .name("p3-reactor-reaper".into())
-                .spawn(move || {
-                    let _ = joined_tx.send(reactor.join());
-                })
-                .ok()?;
-            let result = joined_rx.recv_timeout(timeout).ok();
-            drop(reaper);
-            result
-        }
-
         let reactor = seismic_threads::spawn("p3-queued-64-host-gated-reactor", move || {
             let outcome = seismic_threads::recoverable(|| -> Result<(), String> {
                 struct ReleaseGates {
@@ -4263,7 +4243,10 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
             }
             None => {
                 producer_guard.release();
-                let _ = submission.finish();
+                // Do not enter an unbounded event synchronization after the
+                // reactor deadline. Forgetting the submission deliberately
+                // quarantines its event and graph owners on this test-failure path.
+                std::mem::forget(submission);
                 panic!("P3 reactor did not exit within the bounded 2-second teardown window");
             }
         }
@@ -4854,5 +4837,71 @@ mod whole_step_issuance_tests {
         let state = WholeStepIssuance::default();
         state.phase.store(u8::MAX, Ordering::Relaxed);
         assert_eq!(state.phase(), WholeStepIssuancePhase::SubmittingUnknown);
+    }
+}
+
+#[cfg(test)]
+fn join_reactor_bounded<T: Send + 'static>(
+    reactor: std::thread::JoinHandle<T>,
+    timeout: std::time::Duration,
+) -> Option<Result<T, Box<dyn std::any::Any + Send>>> {
+    let (joined_tx, joined_rx) = std::sync::mpsc::sync_channel(1);
+    let reaper = std::thread::Builder::new()
+        .name("p3-reactor-reaper".into())
+        .spawn(move || {
+            let _ = joined_tx.send(reactor.join());
+        })
+        .ok()?;
+    let result = joined_rx.recv_timeout(timeout).ok();
+    drop(reaper);
+    result
+}
+
+#[cfg(test)]
+mod reactor_bounded_join_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn bounded_join_returns_only_after_worker_locals_are_dropped() {
+        struct ExitSignal(Arc<AtomicBool>);
+        impl Drop for ExitSignal {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let worker_dropped = Arc::clone(&dropped);
+        let worker = std::thread::spawn(move || {
+            let _signal = ExitSignal(worker_dropped);
+            42u32
+        });
+        let joined = join_reactor_bounded(worker, Duration::from_secs(1))
+            .expect("worker must finish within the test deadline")
+            .expect("worker must not panic");
+        assert_eq!(joined, 42);
+        assert!(dropped.load(Ordering::Acquire), "worker locals must drop before join completes");
+    }
+
+    #[test]
+    fn bounded_join_detaches_reaper_after_timeout_without_blocking_caller() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (exited_tx, exited_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+            let _ = exited_tx.send(());
+        });
+        assert!(join_reactor_bounded(worker, Duration::from_millis(10)).is_none());
+        release_tx.send(()).expect("timed-out worker remains alive and releasable");
+        exited_rx.recv_timeout(Duration::from_secs(1)).expect("detached worker must be able to exit");
+    }
+
+    #[test]
+    fn bounded_join_preserves_worker_panic_payload() {
+        let worker = std::thread::spawn(|| panic!("bounded worker panic"));
+        let payload = join_reactor_bounded(worker, Duration::from_secs(1))
+            .expect("panicking worker must still be joined")
+            .expect_err("panic payload must be returned");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"bounded worker panic"));
     }
 }
