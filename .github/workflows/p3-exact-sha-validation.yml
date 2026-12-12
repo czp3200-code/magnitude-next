@@ -114,9 +114,10 @@ jobs:
           test "$actual_sha" = "$TARGET_SHA"
           git cat-file -e "${TARGET_SHA}^{commit}"
           git show -s --format=fuller "$TARGET_SHA" > artifacts/target-commit.txt
-          if [[ -n "$(git status --porcelain)" ]]; then
-            echo "Checkout worktree is unexpectedly dirty." | tee artifacts/checkout-error.txt
-            git status --short | tee -a artifacts/checkout-error.txt
+          status_output="$(git status --porcelain --untracked-files=all -- . ':(exclude)artifacts/**')"
+          if [[ -n "$status_output" ]]; then
+            echo "Checkout worktree is unexpectedly dirty outside the workflow evidence directory." | tee artifacts/checkout-error.txt
+            printf '%s\n' "$status_output" | tee -a artifacts/checkout-error.txt
             exit 1
           fi
           echo "Exact SHA assertion passed; checkout worktree is clean." | tee -a artifacts/checkout-sha.txt
