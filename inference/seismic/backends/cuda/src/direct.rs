@@ -4975,7 +4975,9 @@ mod reactor_bounded_join_tests {
     fn bounded_join_returns_only_after_worker_locals_are_dropped() {
         struct ExitSignal(Arc<AtomicBool>);
         impl Drop for ExitSignal {
-            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
         }
         let dropped = Arc::new(AtomicBool::new(false));
         let worker_dropped = Arc::clone(&dropped);
@@ -4987,7 +4989,10 @@ mod reactor_bounded_join_tests {
             .expect("worker must finish within the test deadline")
             .expect("worker must not panic");
         assert_eq!(joined, 42);
-        assert!(dropped.load(Ordering::Acquire), "worker locals must drop before join completes");
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "worker locals must drop before join completes"
+        );
     }
 
     #[test]
@@ -5000,7 +5005,9 @@ mod reactor_bounded_join_tests {
         }).expect("timeout worker must start");
         assert!(join_reactor_bounded(worker, Duration::from_millis(10)).is_none());
         release_tx.send(()).expect("timed-out worker remains alive and releasable");
-        exited_rx.recv_timeout(Duration::from_secs(1)).expect("detached worker must be able to exit");
+        exited_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("detached worker must be able to exit");
     }
 
     #[test]
