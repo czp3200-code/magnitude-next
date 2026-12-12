@@ -4459,11 +4459,21 @@ mod event_query_classification_tests {
     fn completion_query_distinguishes_pending_terminal_loss_and_unknown_errors() {
         assert_eq!(DriverError::classify_event_query(Ok(true)), EventQueryState::Complete);
         assert_eq!(DriverError::classify_event_query(Ok(false)), EventQueryState::Pending);
-        assert_eq!(DriverError::classify_event_query(Err(error(4))), EventQueryState::DeviceLost);
-        assert_eq!(DriverError::classify_event_query(Err(error(46))), EventQueryState::UnknownError);
-        assert_eq!(DriverError::classify_event_query(Err(error(999))), EventQueryState::UnknownError);
-        assert!(DriverError::event_query_terminal(Err(error(4))));
-        assert!(!DriverError::event_query_terminal(Err(error(46))));
-        assert!(!DriverError::event_query_terminal(Err(error(999))));
+        for code in [4, 214, 700, 702, 710, 714, 715, 716, 717, 718, 719] {
+            assert_eq!(
+                DriverError::classify_event_query(Err(error(code))),
+                EventQueryState::DeviceLost,
+                "terminal device-loss code {code} must retire the flight"
+            );
+            assert!(DriverError::event_query_terminal(Err(error(code))));
+        }
+        for code in [2, 46, 999] {
+            assert_eq!(
+                DriverError::classify_event_query(Err(error(code))),
+                EventQueryState::UnknownError,
+                "non-terminal or unknown error {code} must fail closed"
+            );
+            assert!(!DriverError::event_query_terminal(Err(error(code))));
+        }
     }
 }
