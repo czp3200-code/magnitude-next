@@ -4437,6 +4437,7 @@ mod whole_step_issuance_tests {
         let worker_quarantines = Arc::clone(&quarantines);
         let worker_launch_calls = Arc::clone(&launch_calls);
         let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
+        let worker_barrier = Arc::clone(&barrier);
         let inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let worker_inject_panic = Arc::clone(&inject_panic);
 
