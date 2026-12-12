@@ -100,7 +100,7 @@ jobs:
           git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin "$TARGET_SHA"
           git -C "$GITHUB_WORKSPACE" checkout --detach FETCH_HEAD
           actual_sha="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
-          printf 'Requested SHA: %s\\nFetched HEAD: %s\\n' "$TARGET_SHA" "$actual_sha" | tee artifacts/checkout-fetch.txt
+          printf 'Requested SHA: %s\nFetched HEAD: %s\n' "$TARGET_SHA" "$actual_sha" | tee artifacts/checkout-fetch.txt
           test "$actual_sha" = "$TARGET_SHA"
 
       - name: Assert checkout SHA and record source identity
