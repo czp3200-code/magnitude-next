@@ -3431,8 +3431,7 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
             );
         }
         for notifier in notifiers {
-            notifier.join().expect("Wake notifier must not panic outside recoverable")
-                .unwrap_or_else(|panic| panic.resume());
+            notifier.join().expect("Wake notifier must not panic outside recoverable");
         }
         assert_eq!(
             *wake.generation.lock().expect("Wake generation lock"),
@@ -3445,8 +3444,7 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
             assert!(done_rx.recv_timeout(Duration::from_secs(2)).expect("all waiters must wake"));
         }
         for waiter in waiters {
-            waiter.join().expect("Wake waiter must not panic outside recoverable")
-                .unwrap_or_else(|panic| panic.resume());
+            waiter.join().expect("Wake waiter must not panic outside recoverable");
         }
     }
 
