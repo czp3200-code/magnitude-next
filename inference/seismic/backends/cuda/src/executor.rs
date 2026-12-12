@@ -63,6 +63,11 @@ const PREWARM_SYNC_EVENTS: usize = 256;
 /// `TransferQueue` / `TransferSync` batches and host-gated flight tracking.
 const PREWARM_STREAM_SYNC_EVENTS: usize = 256;
 
+/// Classifies a stream-sync event before pooling or retiring its handle.
+fn stream_event_state(event: &Event) -> crate::driver::EventQueryState {
+    crate::driver::DriverError::classify_event_query(event.query())
+}
+
 /// A pooled CUDA [`Event`] returned automatically to its owning [`EventPool`]
 /// on drop without invoking `cuEventDestroy_v2` on hot or host-gated paths.
 pub struct PooledEvent {
@@ -179,17 +184,22 @@ impl EventPool {
             } else if !pool.in_flight.is_empty() {
                 let mut idx = 0;
                 while idx < pool.in_flight.len() {
-                    if pool.in_flight[idx].query().unwrap_or(false) {
-                        let event = pool.in_flight.swap_remove(idx);
-                        if reclaimed.is_none() {
-                            reclaimed = Some(event);
-                        } else if pool.ready.len() < MAX_POOLED_EVENTS {
-                            pool.ready.push(event);
-                        } else {
-                            overflow.push(event);
+                    match stream_event_state(&pool.in_flight[idx]) {
+                        crate::driver::EventQueryState::Complete => {
+                            let event = pool.in_flight.swap_remove(idx);
+                            if reclaimed.is_none() {
+                                reclaimed = Some(event);
+                            } else if pool.ready.len() < MAX_POOLED_EVENTS {
+                                pool.ready.push(event);
+                            } else {
+                                overflow.push(event);
+                            }
                         }
-                    } else {
-                        idx += 1;
+                        crate::driver::EventQueryState::DeviceLost => {
+                            overflow.push(pool.in_flight.swap_remove(idx));
+                        }
+                        crate::driver::EventQueryState::Pending
+                        | crate::driver::EventQueryState::UnknownError => idx += 1,
                     }
                 }
             }
@@ -239,20 +249,24 @@ impl EventPool {
 
     fn release_stream_sync(&self, event: Event) {
         let context = event.context().clone();
-        let completed = event.query().unwrap_or(false);
+        let state = stream_event_state(&event);
         let overflow = {
             let mut pool = self
                 .stream_sync
                 .lock()
                 .expect("CUDA stream-sync event pool lock");
-            if !completed {
-                pool.in_flight.push(event);
-                None
-            } else if pool.ready.len() < MAX_POOLED_EVENTS {
-                pool.ready.push(event);
-                None
-            } else {
-                Some(event)
+            match state {
+                crate::driver::EventQueryState::Pending
+                | crate::driver::EventQueryState::UnknownError => {
+                    pool.in_flight.push(event);
+                    None
+                }
+                crate::driver::EventQueryState::Complete if pool.ready.len() < MAX_POOLED_EVENTS => {
+                    pool.ready.push(event);
+                    None
+                }
+                crate::driver::EventQueryState::Complete
+                | crate::driver::EventQueryState::DeviceLost => Some(event),
             }
         };
         if let Some(event) = overflow {
