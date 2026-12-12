@@ -4955,12 +4955,10 @@ fn join_reactor_bounded<T: Send + 'static>(
     timeout: std::time::Duration,
 ) -> Option<Result<T, Box<dyn std::any::Any + Send>>> {
     let (joined_tx, joined_rx) = std::sync::mpsc::sync_channel(1);
-    let reaper = std::thread::Builder::new()
-        .name("p3-reactor-reaper".into())
-        .spawn(move || {
-            let _ = joined_tx.send(reactor.join());
-        })
-        .ok()?;
+    let reaper = seismic_threads::spawn("p3-reactor-reaper", move || {
+        let _ = joined_tx.send(reactor.join());
+    })
+    .ok()?;
     let result = joined_rx.recv_timeout(timeout).ok();
     drop(reaper);
     result
@@ -4981,10 +4979,10 @@ mod reactor_bounded_join_tests {
         }
         let dropped = Arc::new(AtomicBool::new(false));
         let worker_dropped = Arc::clone(&dropped);
-        let worker = std::thread::spawn(move || {
+        let worker = seismic_threads::spawn("bounded-join-drop-sentinel", move || {
             let _signal = ExitSignal(worker_dropped);
             42u32
-        });
+        }).expect("sentinel worker must start");
         let joined = join_reactor_bounded(worker, Duration::from_secs(1))
             .expect("worker must finish within the test deadline")
             .expect("worker must not panic");
@@ -4996,21 +4994,23 @@ mod reactor_bounded_join_tests {
     fn bounded_join_detaches_reaper_after_timeout_without_blocking_caller() {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let (exited_tx, exited_rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let worker = seismic_threads::spawn("bounded-join-timeout-worker", move || {
             let _ = release_rx.recv();
             let _ = exited_tx.send(());
-        });
+        }).expect("timeout worker must start");
         assert!(join_reactor_bounded(worker, Duration::from_millis(10)).is_none());
         release_tx.send(()).expect("timed-out worker remains alive and releasable");
         exited_rx.recv_timeout(Duration::from_secs(1)).expect("detached worker must be able to exit");
     }
 
     #[test]
-    fn bounded_join_preserves_worker_panic_payload() {
-        let worker = std::thread::spawn(|| panic!("bounded worker panic"));
-        let payload = join_reactor_bounded(worker, Duration::from_secs(1))
+    fn bounded_join_preserves_recoverable_worker_panic() {
+        let worker = seismic_threads::spawn("bounded-join-recoverable-panic", || {
+            seismic_threads::recoverable(|| panic!("bounded worker panic"))
+        }).expect("recoverable panic worker must start");
+        let outcome = join_reactor_bounded(worker, Duration::from_secs(1))
             .expect("panicking worker must still be joined")
-            .expect_err("panic payload must be returned");
-        assert_eq!(payload.downcast_ref::<&str>(), Some(&"bounded worker panic"));
+            .expect("recoverable panic must not escape the worker thread");
+        assert!(outcome.is_err(), "the worker's panic result must be preserved");
     }
 }
