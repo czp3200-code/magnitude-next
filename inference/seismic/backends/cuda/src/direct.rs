@@ -3358,6 +3358,92 @@ extern "C" __global__ void mark(unsigned int* out, Words words, unsigned int* sc
     }
 
     #[test]
+    fn wake_timeout_returns_false_without_a_notification() {
+        let wake = Wake::new();
+        let started = std::time::Instant::now();
+        assert!(!wake.wait(|| false, std::time::Duration::from_millis(10)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wake_predicate_panic_does_not_poison_the_generation_lock() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let wake = Wake::new();
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            wake.wait(|| panic!("injected Wake predicate panic"), std::time::Duration::from_secs(1))
+        }));
+        assert!(panic.is_err(), "the predicate panic must propagate to its owner");
+        wake.notify();
+        assert!(wake.wait(|| true, std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn wake_generation_wraps_without_losing_the_notification() {
+        let wake = Wake::new();
+        *wake.generation.lock().expect("Wake generation lock") = u64::MAX;
+        wake.notify();
+        assert_eq!(*wake.generation.lock().expect("Wake generation lock"), 0);
+        assert!(wake.wait(|| true, std::time::Duration::ZERO));
+    }
+
+    #[test]
+    fn wake_broadcast_reaches_all_waiters_despite_early_and_repeated_notifications() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const WAITERS: usize = 8;
+        let wake = Arc::new(Wake::new());
+        let reached = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut waiters = Vec::with_capacity(WAITERS);
+        for _ in 0..WAITERS {
+            let wake = Arc::clone(&wake);
+            let reached = Arc::clone(&reached);
+            let started = Arc::clone(&started);
+            let done_tx = done_tx.clone();
+            waiters.push(seismic_threads::spawn("wake-broadcast-waiter", move || {
+                started.fetch_add(1, Ordering::Release);
+                let result = wake.wait(|| reached.load(Ordering::Acquire), Duration::from_secs(2));
+                let _ = done_tx.send(result);
+            }).expect("Wake waiter must start"));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while started.load(Ordering::Acquire) != WAITERS {
+            assert!(std::time::Instant::now() < deadline, "all Wake waiters must start");
+            std::thread::yield_now();
+        }
+        // Notifications without a true predicate must not complete any waiter.
+        for _ in 0..4 { wake.notify(); }
+        reached.store(true, Ordering::Release);
+        wake.notify();
+        for _ in 0..WAITERS {
+            assert!(done_rx.recv_timeout(Duration::from_secs(2)).expect("all waiters must wake"));
+        }
+        for waiter in waiters {
+            waiter.join().expect("Wake waiter must not panic outside recoverable")
+                .unwrap_or_else(|panic| panic.resume());
+        }
+    }
+
+    #[test]
+    fn wake_notifier_reports_a_poisoned_generation_lock_instead_of_silently_skipping() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let wake = Arc::new(Wake::new());
+        let poison = Arc::clone(&wake);
+        let poisoner = seismic_threads::spawn("wake-generation-poisoner", move || {
+            seismic_threads::recoverable(|| {
+                let _guard = poison.generation.lock().expect("initial Wake lock");
+                panic!("injected panic while owning Wake generation lock");
+            })
+        }).expect("Wake poisoner must start");
+        assert!(poisoner.join().expect("poisoner thread must join").is_err());
+        let notifier = catch_unwind(AssertUnwindSafe(|| wake.notify()));
+        assert!(notifier.is_err(), "notifier must surface the poisoned-lock failure");
+    }
+
+    #[test]
     fn graph_driver_error_classifies_oom_device_loss_and_other() {
         use seismic_compiler::errors::{ExecutionError, RefusalReading};
 
