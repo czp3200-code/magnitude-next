@@ -4110,10 +4110,16 @@ impl NativeSubmission {
         submission: seismic_cuda::direct::DirectSubmission,
         retained: Arc<dyn std::any::Any + Send + Sync>,
     ) -> Self {
+        // Unwind-safe conversion (F1): if lease/route construction panics,
+        // the backend submission must leak rather than run its synchronizing
+        // terminal Drop during unwind.
+        let submission = std::mem::ManuallyDrop::new(submission);
         let mut lease = graph_replays::BindingLease::new();
         lease.push(retained);
         Self {
-            route: Arc::new(RouteSubmission::Committed(Committed::Cuda(submission))),
+            route: Arc::new(RouteSubmission::Committed(Committed::Cuda(
+                std::mem::ManuallyDrop::into_inner(submission),
+            ))),
             gates: Vec::new(),
             barriers: Vec::new(),
             _lease: lease,

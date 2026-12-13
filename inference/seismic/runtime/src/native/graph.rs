@@ -8736,6 +8736,67 @@ impl<T: ?Sized> Drop for WholeStepCallerGuard<'_, T> {
     }
 }
 
+/// Unwind-safe owner for a backend submission between backend success and
+/// completed caller handoff (F1).
+///
+/// While armed, Drop deliberately leaks the submission instead of running
+/// its terminal Drop: `DirectSubmission`/`NativeSubmission` retirement may
+/// synchronize a stream parked behind a host gate, which must never happen
+/// during unwind before `finish_ok` and `HandedOff` are both established.
+/// Disarm only via [`Self::into_submission`] after handoff succeeds, or
+/// [`Self::quarantine`] on an explicit failed handoff.
+struct PendingWholeStepSubmission<T> {
+    submission: Option<T>,
+}
+
+impl<T> PendingWholeStepSubmission<T> {
+    fn new(submission: T) -> Self {
+        Self { submission: Some(submission) }
+    }
+
+    fn submission(&self) -> &T {
+        self.submission
+            .as_ref()
+            .expect("pending whole-step submission is present until handoff")
+    }
+
+    /// Convert the pending submission (e.g. `DirectSubmission` into
+    /// `NativeSubmission`) while keeping it under pending ownership. The
+    /// conversion itself must be unwind-safe for the consumed value;
+    /// `NativeSubmission::from_cuda_direct` leaks rather than synchronously
+    /// dropping its argument if construction unwinds.
+    fn convert<U>(mut self, convert: impl FnOnce(T) -> U) -> PendingWholeStepSubmission<U> {
+        let submission = self
+            .submission
+            .take()
+            .expect("pending whole-step submission is present until handoff");
+        PendingWholeStepSubmission::new(convert(submission))
+    }
+
+    /// Explicit failed handoff: retain the submission permanently.
+    fn quarantine(mut self) {
+        if let Some(submission) = self.submission.take() {
+            std::mem::forget(submission);
+        }
+    }
+
+    /// Completed handoff: release the submission to its terminal owner,
+    /// whose Drop may now retire it normally.
+    fn into_submission(mut self) -> T {
+        self.submission
+            .take()
+            .expect("pending whole-step submission is present until handoff")
+    }
+}
+
+impl<T> Drop for PendingWholeStepSubmission<T> {
+    fn drop(&mut self) {
+        if let Some(submission) = self.submission.take() {
+            std::mem::forget(submission);
+        }
+    }
+}
+
 impl CompiledWholeStep {
     /// Inject a post-launch event-record failure on the next [`Self::launch`]
     /// call to verify non-blocking `Unfenced` / `Uncertain` quarantine without
@@ -8810,22 +8871,30 @@ impl CompiledWholeStep {
             inject_fail,
         ) {
             Ok(committed) => {
+                // F1: the backend submission enters pending ownership
+                // immediately; no unwind between here and completed caller
+                // handoff may run its synchronizing terminal Drop.
+                let pending = PendingWholeStepSubmission::new(committed);
                 self.device.native.record_whole_step_replay();
-                let submission = super::NativeSubmission::from_cuda_direct(
-                    committed,
-                    Arc::clone(&self.retained),
-                );
-                let completion = submission.completion();
+                let pending = pending.convert(|committed| {
+                    super::NativeSubmission::from_cuda_direct(
+                        committed,
+                        Arc::clone(&self.retained),
+                    )
+                });
+                let completion = pending.submission().completion();
                 if !caller_guard.finish_ok(completion, self.has_writes) {
                     // The backend has issued work and this submission owns its
                     // completion event. Its Drop may synchronize a stream parked
                     // behind a host gate, so a failed handoff must retain it.
-                    std::mem::forget(submission);
+                    pending.quarantine();
                     return Err(CallError::Execution(ExecutionError::SubmissionFailed(
                         "whole-step caller ownership handoff failed".into(),
                     )));
                 }
-                Ok(NativeGraphCompletion { submission })
+                Ok(NativeGraphCompletion {
+                    submission: pending.into_submission(),
+                })
             }
             Err(seismic_cuda::direct::WholeStepLaunchError::NotSubmitted(e)) => {
                 Err(CallError::Execution(e))
@@ -12823,5 +12892,191 @@ mod phase_a2_1_p1_tests {
             .acquire_for_launch(true)
             .expect("tracker remains launchable after Prepared unwind");
         drop(permit);
+    }
+}
+
+#[cfg(test)]
+mod phase_a2_1_p9_p12_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Submission sentinel whose terminal Drop synchronizes, mirroring
+    /// DirectSubmission/NativeSubmission retirement.
+    struct SyncSubmission {
+        syncs: Arc<AtomicUsize>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for SyncSubmission {
+        fn drop(&mut self) {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct RetainedDrop(Arc<AtomicUsize>);
+
+    impl Drop for RetainedDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct PendingCompletion;
+
+    impl crate::completion::DeviceCompletion for PendingCompletion {
+        fn completed(&self) -> Result<bool, ExecutionError> {
+            Ok(false)
+        }
+        fn ended(&self) -> Result<(), ExecutionError> {
+            Ok(())
+        }
+    }
+
+    struct Handoff {
+        tracker: Arc<crate::driver::WholeStepTracker>,
+        guard: Option<WholeStepCallerGuard<'static, RetainedDrop>>,
+        retained_drops: Arc<AtomicUsize>,
+        syncs: Arc<AtomicUsize>,
+        submission_drops: Arc<AtomicUsize>,
+    }
+
+    // The guard borrows the issuance; leak it for the test's lifetime so the
+    // handoff bundle is self-contained. The issuance state itself is the
+    // production state machine, advanced through the real transitions.
+    fn fenced_handoff() -> Handoff {
+        let tracker = Arc::new(crate::driver::WholeStepTracker::default());
+        let permit = tracker.acquire_for_launch(true).expect("launch permit");
+        let issuance: &'static seismic_cuda::direct::WholeStepIssuance =
+            Box::leak(Box::new(seismic_cuda::direct::WholeStepIssuance::default()));
+        assert!(issuance.mark_submitting_unknown());
+        assert!(issuance.mark_issued_unfenced());
+        assert!(issuance.mark_fenced_in_flight());
+        let retained_drops = Arc::new(AtomicUsize::new(0));
+        let retained = Arc::new(RetainedDrop(Arc::clone(&retained_drops)));
+        let guard = WholeStepCallerGuard::new(issuance, permit, retained);
+        Handoff {
+            tracker,
+            guard: Some(guard),
+            retained_drops,
+            syncs: Arc::new(AtomicUsize::new(0)),
+            submission_drops: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    impl Handoff {
+        fn pending(&self) -> PendingWholeStepSubmission<SyncSubmission> {
+            PendingWholeStepSubmission::new(SyncSubmission {
+                syncs: Arc::clone(&self.syncs),
+                drops: Arc::clone(&self.submission_drops),
+            })
+        }
+        fn assert_quarantined_without_sync(&self, point: &str) {
+            assert_eq!(self.syncs.load(Ordering::SeqCst), 0,
+                "{point}: pending submission must not synchronously drop during unwind");
+            assert_eq!(self.submission_drops.load(Ordering::SeqCst), 0,
+                "{point}: pending submission must be retained, not dropped");
+            assert_eq!(self.tracker.encoding_for_test(), 0,
+                "{point}: encoding must balance exactly once");
+            assert!(self.tracker.quarantined_for_test(),
+                "{point}: caller guard must terminally quarantine the tracker");
+            assert_eq!(self.retained_drops.load(Ordering::SeqCst), 0,
+                "{point}: retained owner must be forgotten, not released");
+        }
+    }
+
+    #[test]
+    fn p9_backend_success_before_runtime_wrap_unwind_is_nonblocking() {
+        let mut handoff = fenced_handoff();
+        let pending = handoff.pending();
+        let guard = handoff.guard.take().expect("guard present");
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            let _pending = pending;
+            panic!("P9: unwind after backend success, before runtime wrap");
+        }));
+        assert!(unwind.is_err());
+        handoff.assert_quarantined_without_sync("P9");
+        assert!(!handoff.tracker.has_completion_fence_for_test(),
+            "P9: no completion fence may be installed before finish_ok");
+    }
+
+    #[test]
+    fn p10_native_submission_before_caller_handoff_unwind_is_nonblocking() {
+        let mut handoff = fenced_handoff();
+        // Convert DirectSubmission-shaped sentinel into a NativeSubmission-
+        // shaped wrapper, still under pending ownership.
+        struct NativeSentinel {
+            _inner: SyncSubmission,
+        }
+        let pending = handoff
+            .pending()
+            .convert(|inner| NativeSentinel { _inner: inner });
+        let guard = handoff.guard.take().expect("guard present");
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            let _pending = pending;
+            panic!("P10: unwind after NativeSubmission construction, before finish_ok");
+        }));
+        assert!(unwind.is_err());
+        handoff.assert_quarantined_without_sync("P10");
+        assert!(!handoff.tracker.has_completion_fence_for_test(),
+            "P10: no completion fence may be installed before finish_ok");
+    }
+
+    #[test]
+    fn p11_between_finish_ok_and_handed_off_unwind_is_fail_closed() {
+        let mut handoff = fenced_handoff();
+        let pending = handoff.pending();
+        let mut guard = handoff.guard.take().expect("guard present");
+        // Install the completion fence exactly as finish_ok does, then
+        // unwind before mark_handed_off closes the caller guard.
+        let completion: Arc<dyn crate::completion::DeviceCompletion> =
+            Arc::new(PendingCompletion);
+        assert!(guard
+            .permit
+            .as_mut()
+            .expect("permit present before handoff")
+            .finish_ok(completion, true));
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            let _pending = pending;
+            panic!("P11: unwind between permit finish_ok and mark_handed_off");
+        }));
+        assert!(unwind.is_err());
+        handoff.assert_quarantined_without_sync("P11");
+        assert!(handoff.tracker.has_completion_fence_for_test(),
+            "P11: the installed completion fence must survive the unwind");
+    }
+
+    #[test]
+    fn p12_after_handed_off_before_return_completion_fence_survives() {
+        let mut handoff = fenced_handoff();
+        let pending = handoff.pending();
+        let mut guard = handoff.guard.take().expect("guard present");
+        let completion: Arc<dyn crate::completion::DeviceCompletion> =
+            Arc::new(PendingCompletion);
+        assert!(guard.finish_ok(completion, true),
+            "handoff must succeed from FencedInFlight");
+        let submission = pending.into_submission();
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            let _submission = submission;
+            panic!("P12: unwind after HandedOff, before returning completion");
+        }));
+        assert!(unwind.is_err());
+        // After completed handoff the submission is an ordinary terminal
+        // owner: its Drop retires exactly once (explicit, bounded), the
+        // tracker is not quarantined, and the fence remains installed.
+        assert_eq!(handoff.syncs.load(Ordering::SeqCst), 1,
+            "P12: handed-off submission must retire exactly once");
+        assert_eq!(handoff.submission_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(handoff.tracker.encoding_for_test(), 0);
+        assert!(!handoff.tracker.quarantined_for_test(),
+            "P12: completed handoff must not quarantine the tracker");
+        assert!(handoff.tracker.has_completion_fence_for_test(),
+            "P12: completion fence must remain installed");
+        assert_eq!(handoff.retained_drops.load(Ordering::SeqCst), 1,
+            "P12: retained owner released exactly once at handoff");
     }
 }

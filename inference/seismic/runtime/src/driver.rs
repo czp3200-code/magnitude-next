@@ -755,6 +755,33 @@ impl WholeStepTracker {
             .is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn encoding_for_test(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .encoding
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quarantined_for_test(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .quarantined
+            .is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_completion_fence_for_test(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.fences.prune();
+        state.fences.last_use.is_some()
+    }
+
     fn last_use(&self) -> Option<Arc<dyn DeviceCompletion>> {
         let mut state = self.state.lock().expect("whole-step hazard lock poisoned");
         state.fences.prune();
