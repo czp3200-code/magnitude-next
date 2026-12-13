@@ -84,6 +84,10 @@ struct MemoryGateState {
     /// returned an unknown error. They are never polled or dropped again;
     /// their active-flight accounting deliberately remains nonzero.
     quarantined_flights: Vec<DeferredFlight>,
+    /// Host-gated permits retained after an uncertain submission. Their
+    /// identities stay in the gate and active accounting remains nonzero;
+    /// the guard objects themselves are intentionally forgotten.
+    quarantined_permits: Vec<HostGatedFlightId>,
     /// First unknown-completion fault, retained for the gate's lifetime.
     fault: Option<MemoryGateFault>,
     next_flight_id: HostGatedFlightId,
@@ -336,6 +340,31 @@ impl HostGatedFlightGuard {
             }
         };
         gate.prune_deferred();
+    }
+
+    /// Quarantine this permit after a submission whose device outcome is
+    /// unknown, fault the gate with `error` as the preserved cause, and wake
+    /// every waiter with that fault. The permit is never ordinarily dropped
+    /// and active-flight accounting deliberately remains nonzero.
+    pub(crate) fn quarantine_uncertain(mut self, error: DriverError) {
+        self.released = true;
+        let gate = &self.stack.memory_gate;
+        {
+            let mut state = gate.lock_state();
+            remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
+            gate.record_fault_locked(
+                &mut state,
+                MemoryGateFault {
+                    flight_id: self.id,
+                    error,
+                },
+            );
+            state.quarantined_permits.push(self.id);
+            let deferred: Vec<_> = state.deferred_flights.drain(..).collect();
+            state.quarantined_flights.extend(deferred);
+            gate.changed.notify_all();
+        }
+        std::mem::forget(self);
     }
 }
 
@@ -1337,25 +1366,6 @@ impl StackGrowth {
     #[cfg(test)]
     pub(crate) fn active_host_gated_for_test(&self) -> u32 {
         self.memory_gate.active_host_gated.load(AtomicOrdering::Acquire)
-    }
-
-    // A SubmittingUnknown unwind intentionally forgets its host-gated permit.
-    // The test first proves that a real changing_memory waiter remains blocked,
-    // then uses this test-only teardown to release that deliberately leaked
-    // permit so the waiter can be joined without leaving a blocked test thread.
-    #[cfg(test)]
-    pub(crate) fn release_one_forgotten_flight_for_test(&self) {
-        let gate = &self.memory_gate;
-        let mut state = gate
-            .state
-            .lock()
-            .expect("a device's driver memory gate lock is never poisoned");
-        assert!(state.unreleased_owners.pop().is_some());
-        assert!(state.active_host_gated > 0);
-        state.active_host_gated -= 1;
-        gate.active_host_gated
-            .store(state.active_host_gated, AtomicOrdering::Release);
-        gate.changed.notify_all();
     }
 
     fn changing_memory(&self) -> Result<ChangingMemoryGuard<'_>, MemoryGateFault> {

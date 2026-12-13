@@ -378,12 +378,31 @@ impl QuarantineExec for Arc<GraphExecOwner> {
     }
 }
 
+/// A host-gated permit whose submission outcome is unknown. Production
+/// permits fault and isolate their MemoryGate; test sentinels only retain
+/// themselves so drop accounting can prove no ordinary drop occurred.
+trait QuarantineUncertainFlight {
+    fn quarantine_uncertain(self, phase: WholeStepIssuancePhase);
+}
+
+impl QuarantineUncertainFlight for HostGatedFlightGuard {
+    fn quarantine_uncertain(self, phase: WholeStepIssuancePhase) {
+        self.quarantine_uncertain(DriverError {
+            operation: "whole-step graph launch",
+            code: 0,
+            description: format!(
+                "submission outcome is unknown in phase {phase:?}; host-gated flight quarantined"
+            ),
+        });
+    }
+}
+
 /// The production ownership seam for a whole-step backend-issued launch.
 ///
 /// This generic bundle is deliberately the implementation of Drop, not a
 /// test-only mirror: the CUDA guard below and CPU-only Sentinel tests both use
 /// this exact state-dependent ownership transition.
-struct BackendIssuedResources<'a, E: QuarantineExec, H, End, Done> {
+struct BackendIssuedResources<'a, E: QuarantineExec, H: QuarantineUncertainFlight, End, Done> {
     issuance: &'a WholeStepIssuance,
     exec: Option<E>,
     host_gated: Option<H>,
@@ -392,7 +411,8 @@ struct BackendIssuedResources<'a, E: QuarantineExec, H, End, Done> {
     armed: bool,
 }
 
-impl<'a, E: QuarantineExec, H, End, Done> BackendIssuedResources<'a, E, H, End, Done> {
+impl<'a, E: QuarantineExec, H: QuarantineUncertainFlight, End, Done>
+    BackendIssuedResources<'a, E, H, End, Done> {
     fn new(
         issuance: &'a WholeStepIssuance,
         exec: E,
@@ -409,26 +429,26 @@ impl<'a, E: QuarantineExec, H, End, Done> BackendIssuedResources<'a, E, H, End, 
     }
 }
 
-impl<E: QuarantineExec, H, End, Done> Drop
+impl<E: QuarantineExec, H: QuarantineUncertainFlight, End, Done> Drop
     for BackendIssuedResources<'_, E, H, End, Done>
 {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        match self.issuance.phase() {
+        let phase = match self.issuance.phase() {
             WholeStepIssuancePhase::Prepared
             | WholeStepIssuancePhase::NotSubmitted
             | WholeStepIssuancePhase::HandedOff => return,
-            WholeStepIssuancePhase::SubmittingUnknown
+            phase @ (WholeStepIssuancePhase::SubmittingUnknown
             | WholeStepIssuancePhase::IssuedUnfenced
-            | WholeStepIssuancePhase::FencedInFlight => {}
-        }
+            | WholeStepIssuancePhase::FencedInFlight) => phase,
+        };
         if let Some(exec) = self.exec.take() {
             exec.quarantine();
         }
         if let Some(guard) = self.host_gated.take() {
-            std::mem::forget(guard);
+            guard.quarantine_uncertain(phase);
         }
         if let Some(event) = self.end.take() {
             std::mem::forget(event);
@@ -3011,7 +3031,9 @@ impl DirectBatch {
             Err(error) => {
                 fence.disarm();
                 if !sync_on_error {
-                    std::mem::forget(host_gated);
+                    if let Some(guard) = host_gated {
+                        guard.quarantine_uncertain(error.clone());
+                    }
                     quarantine_execs(replayed);
                     return Err(submission(error));
                 }
@@ -3026,7 +3048,9 @@ impl DirectBatch {
                         // replayed graph executables and retain host-gated flight
                         // permit so neither is released while unfenced work may
                         // still execute.
-                        std::mem::forget(host_gated);
+                        if let Some(guard) = host_gated {
+                            guard.quarantine_uncertain(waited.clone());
+                        }
                         quarantine_execs(replayed);
                         ExecutionError::IssueAndCompletionFailed {
                             issue: Box::new(submission(error)),
@@ -4607,6 +4631,12 @@ mod whole_step_issuance_tests {
         }
     }
 
+    impl QuarantineUncertainFlight for P2Sentinel {
+        fn quarantine_uncertain(self, _phase: WholeStepIssuancePhase) {
+            std::mem::forget(self);
+        }
+    }
+
     fn assert_prepared_unwind_drops_owned_resources(host_gated: bool) {
         let issuance = Arc::new(WholeStepIssuance::default());
         let drops = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
@@ -4681,38 +4711,41 @@ mod whole_step_issuance_tests {
     }
 
     // Failure-path owner for the real waiter test. If an assertion or timeout
-    // unwinds the coordinator, Drop releases the worker rendezvous, boundedly
-    // joins the worker, retires only the intentionally forgotten test permit
-    // after worker completion, and boundedly joins the waiter. A timed-out
-    // thread is detached rather than blocking teardown forever. Production
-    // resource Drop behavior is not changed.
+    // unwinds the coordinator, Drop releases the worker rendezvous and
+    // boundedly joins the worker and waiter. A timed-out thread is detached
+    // rather than blocking teardown forever. The quarantined permit and gate
+    // fault are intentionally retained.
+    type P3Waiter = (
+        std::thread::JoinHandle<Result<(), seismic_threads::Panic>>,
+        std::sync::mpsc::Receiver<bool>,
+    );
+
     struct P3TestTeardown {
-        stack: Arc<driver::StackGrowth>,
         continue_tx: Option<std::sync::mpsc::Sender<()>>,
         worker: Option<std::thread::JoinHandle<Result<(), seismic_threads::Panic>>>,
         worker_done_rx: std::sync::mpsc::Receiver<()>,
-        waiter: Option<(std::thread::JoinHandle<Result<(), seismic_threads::Panic>>, std::sync::mpsc::Receiver<()>)>,
+        waiter: Option<P3Waiter>,
+        waiter_fault: Option<bool>,
     }
 
     impl P3TestTeardown {
         fn new(
-            stack: Arc<driver::StackGrowth>,
             continue_tx: std::sync::mpsc::Sender<()>,
             worker: std::thread::JoinHandle<Result<(), seismic_threads::Panic>>,
             worker_done_rx: std::sync::mpsc::Receiver<()>,
         ) -> Self {
             Self {
-                stack,
                 continue_tx: Some(continue_tx),
                 worker: Some(worker),
                 worker_done_rx,
                 waiter: None,
+                waiter_fault: None,
             }
         }
         fn set_waiter(
             &mut self,
             waiter: std::thread::JoinHandle<Result<(), seismic_threads::Panic>>,
-            acquired_rx: std::sync::mpsc::Receiver<()>,
+            acquired_rx: std::sync::mpsc::Receiver<bool>,
         ) {
             self.waiter = Some((waiter, acquired_rx));
         }
@@ -4731,24 +4764,29 @@ mod whole_step_issuance_tests {
                 false
             }
         }
-        fn waiter_remains_blocked(&self) -> bool {
-            let Some((_, rx)) = &self.waiter else { return true; };
-            matches!(rx.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+        fn waiter_received_fault(&mut self) -> bool {
+            if let Some(fault) = self.waiter_fault {
+                return fault;
+            }
+            let Some((_, rx)) = &self.waiter else { return false; };
+            let fault = matches!(
+                rx.recv_timeout(std::time::Duration::from_secs(2)),
+                Ok(true)
+            );
+            self.waiter_fault = Some(fault);
+            fault
         }
         fn cleanup(&mut self) -> bool {
             self.release_worker();
             let worker_ok = self.join_worker();
-            // Only after the worker has unwound may the test retire its retained
-            // permit. This is test teardown, not a production permit release.
-            let permit_ok = if worker_ok && self.stack.active_host_gated_for_test() > 0 {
-                std::panic::catch_unwind(AssertUnwindSafe(|| self.stack.release_one_forgotten_flight_for_test())).is_ok()
-            } else {
-                worker_ok
-            };
+            // The quarantined permit is intentionally retained by the faulted
+            // gate; teardown must not retire it or clear the fault.
+            let permit_ok = worker_ok;
             let waiter_ok = if let Some((waiter, rx)) = self.waiter.take() {
-                // Never join a waiter unless its completion signal arrived. If
-                // permit retirement failed, detach instead of blocking teardown.
-                if rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+                // Never join a waiter unless its completion signal arrived.
+                if self.waiter_fault.is_some()
+                    || rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok()
+                {
                     waiter.join().is_ok_and(|outcome| outcome.is_ok())
                 } else {
                     drop(waiter);
@@ -4829,7 +4867,6 @@ mod whole_step_issuance_tests {
         }).expect("P3 test worker must start");
 
         let mut teardown = P3TestTeardown::new(
-            Arc::clone(&stack),
             worker_continue_tx,
             worker,
             worker_done_rx,
@@ -4849,10 +4886,8 @@ mod whole_step_issuance_tests {
             let waiter_thread = seismic_threads::spawn("p3-memory-gate-waiter", move || {
                 seismic_threads::recoverable(|| {
                     started_tx.send(()).expect("test coordinator remains alive");
-                    let _changing = waiter_stack
-                        .changing_memory_for_test()
-                        .expect("test gate remains unfaulted in this commit");
-                    acquired_tx.send(()).expect("test coordinator remains alive");
+                    let faulted = waiter_stack.changing_memory_for_test().is_err();
+                    acquired_tx.send(faulted).expect("test coordinator remains alive");
                 })
             }).expect("P3 waiter thread must start");
             teardown.set_waiter(waiter_thread, acquired_rx);
@@ -4900,14 +4935,17 @@ mod whole_step_issuance_tests {
         }
 
         if waiter_started {
-            assert!(teardown.waiter_remains_blocked(),
-                "a real changing_memory waiter must remain blocked after SubmittingUnknown unwind");
+            assert!(teardown.waiter_received_fault(),
+                "a real changing_memory waiter must wake with the MemoryGate fault after SubmittingUnknown unwind");
         }
 
         assert!(teardown.cleanup(),
-            "test-only teardown must release its retained permit and join all waiter threads");
+            "test teardown must join all threads without retiring the quarantined permit");
         if host_gated {
-            assert_eq!(stack.active_host_gated_for_test(), 0);
+            assert_eq!(stack.active_host_gated_for_test(), 1,
+                "quarantined permit accounting must remain nonzero");
+            assert!(stack.changing_memory_for_test().is_err(),
+                "new changing-memory entrants must fail fast after uncertain submission");
         }
     }
 
