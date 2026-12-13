@@ -353,16 +353,85 @@ impl WholeStepIssuance {
             && self.phase.compare_exchange(current as u8, WholeStepIssuancePhase::NotSubmitted as u8, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
-    fn mark_issued_unfenced(&self) -> bool {
+    // Public like mark_submitting_unknown/mark_handed_off: the runtime
+    // caller tests drive the real issuance state to FencedInFlight.
+    pub fn mark_issued_unfenced(&self) -> bool {
         self.advance(WholeStepIssuancePhase::SubmittingUnknown, WholeStepIssuancePhase::IssuedUnfenced)
     }
 
-    fn mark_fenced_in_flight(&self) -> bool {
+    pub fn mark_fenced_in_flight(&self) -> bool {
         self.advance(WholeStepIssuancePhase::IssuedUnfenced, WholeStepIssuancePhase::FencedInFlight)
     }
 
     pub fn mark_handed_off(&self) -> bool {
         self.advance(WholeStepIssuancePhase::FencedInFlight, WholeStepIssuancePhase::HandedOff)
+    }
+}
+
+/// Deterministic one-shot fault-injection points for whole-step issuance
+/// tests (P3–P8 of the P0–P12 deterministic injection matrix).
+///
+/// Shared by the backend tests in this module and the runtime caller tests
+/// so both sides name the same boundaries. This is test infrastructure
+/// only: the production launch path never constructs or consults it, so it
+/// adds no runtime cost or parameter to `launch_whole_step_no_sync`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeStepInjectionPoint {
+    /// After `mark_submitting_unknown`, before the driver launch call.
+    P3,
+    /// The driver may have accepted the launch, but the issuance phase has
+    /// not yet advanced past `SubmittingUnknown`.
+    P4,
+    /// After `mark_issued_unfenced`, before any event record.
+    P5,
+    /// A partial event record has been attempted, before flush succeeds.
+    P6,
+    /// Host-gated: the flight guard has been released to deferred
+    /// retirement while the phase is still `IssuedUnfenced`.
+    /// Non-host-gated: the fence is recorded and flushed, still unfenced.
+    P7,
+    /// After `mark_fenced_in_flight`, before the backend returns or the
+    /// issued-resources guard is disarmed.
+    P8,
+}
+
+/// A one-shot [`WholeStepInjectionPoint`] injector for deterministic
+/// unwind tests.
+///
+/// [`Self::fire`] panics exactly once, only when called with the armed
+/// point; every other call is a no-op. Callers must fire a point only
+/// after that boundary's state/resource transition has completed, and
+/// production code must never catch or suppress the panic: the test
+/// harness catches the unwind and asserts the resulting ownership
+/// disposition.
+pub struct WholeStepInjection {
+    point: WholeStepInjectionPoint,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl WholeStepInjection {
+    /// Arm a one-shot injection at `point`.
+    pub fn new(point: WholeStepInjectionPoint) -> Self {
+        Self { point, fired: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// The armed injection point.
+    pub fn point(&self) -> WholeStepInjectionPoint {
+        self.point
+    }
+
+    /// Whether the armed point has already fired.
+    pub fn has_fired(&self) -> bool {
+        self.fired.load(Ordering::Acquire)
+    }
+
+    /// Panic if `point` is the armed point and it has not fired yet.
+    /// The one-shot latch is consumed before panicking, so a second call
+    /// at the same point (for example during cleanup) never re-panics.
+    pub fn fire(&self, point: WholeStepInjectionPoint) {
+        if point == self.point && !self.fired.swap(true, Ordering::AcqRel) {
+            panic!("deterministic whole-step fault injection at {point:?}");
+        }
     }
 }
 
@@ -4710,25 +4779,26 @@ mod whole_step_issuance_tests {
         assert_prepared_unwind_drops_owned_resources(true);
     }
 
-    // Failure-path owner for the real waiter test. If an assertion or timeout
-    // unwinds the coordinator, Drop releases the worker rendezvous and
-    // boundedly joins the worker and waiter. A timed-out thread is detached
-    // rather than blocking teardown forever. The quarantined permit and gate
-    // fault are intentionally retained.
-    type P3Waiter = (
+    // Failure-path owner for the real waiter tests. If an assertion or
+    // timeout unwinds the coordinator, Drop releases the worker rendezvous
+    // and boundedly joins the worker and waiter. A timed-out thread is
+    // detached rather than blocking teardown forever. A quarantined permit
+    // and gate fault are intentionally retained.
+    type MemoryGateWaiter = (
         std::thread::JoinHandle<Result<(), seismic_threads::Panic>>,
         std::sync::mpsc::Receiver<bool>,
     );
 
-    struct P3TestTeardown {
+    struct WholeStepIssuanceTestTeardown {
         continue_tx: Option<std::sync::mpsc::Sender<()>>,
         worker: Option<std::thread::JoinHandle<Result<(), seismic_threads::Panic>>>,
         worker_done_rx: std::sync::mpsc::Receiver<()>,
-        waiter: Option<P3Waiter>,
-        waiter_fault: Option<bool>,
+        waiter: Option<MemoryGateWaiter>,
+        waiter_outcome: Option<bool>,
+        cleanups: usize,
     }
 
-    impl P3TestTeardown {
+    impl WholeStepIssuanceTestTeardown {
         fn new(
             continue_tx: std::sync::mpsc::Sender<()>,
             worker: std::thread::JoinHandle<Result<(), seismic_threads::Panic>>,
@@ -4739,7 +4809,8 @@ mod whole_step_issuance_tests {
                 worker: Some(worker),
                 worker_done_rx,
                 waiter: None,
-                waiter_fault: None,
+                waiter_outcome: None,
+                cleanups: 0,
             }
         }
         fn set_waiter(
@@ -4750,13 +4821,16 @@ mod whole_step_issuance_tests {
             self.waiter = Some((waiter, acquired_rx));
         }
         fn release_worker(&mut self) {
-            if let Some(tx) = self.continue_tx.take() { let _ = tx.send(()); }
+            if let Some(tx) = self.continue_tx.take() {
+                let _ = tx.send(());
+            }
         }
         fn join_worker(&mut self) -> bool {
-            let Some(worker) = self.worker.take() else { return true; };
-            // A broken worker rendezvous must not hang the test process forever.
-            // Join only after an explicit completion signal; dropping the handle
-            // detaches a worker that failed to terminate within the bounded wait.
+            let Some(worker) = self.worker.take() else { return true };
+            // A broken worker rendezvous must not hang the test process
+            // forever. Join only after an explicit completion signal;
+            // dropping the handle detaches a worker that failed to
+            // terminate within the bounded wait.
             if self.worker_done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
                 worker.join().is_ok_and(|outcome| outcome.is_ok())
             } else {
@@ -4764,27 +4838,43 @@ mod whole_step_issuance_tests {
                 false
             }
         }
-        fn waiter_received_fault(&mut self) -> bool {
-            if let Some(fault) = self.waiter_fault {
-                return fault;
+        /// Bounded waiter completion: `Some(true)` if the waiter received
+        /// the MemoryGate fault, `Some(false)` if it acquired
+        /// changing-memory normally, `None` on timeout. The outcome is
+        /// cached so cleanup never receives twice.
+        fn waiter_outcome(&mut self) -> Option<bool> {
+            if let Some(outcome) = self.waiter_outcome {
+                return Some(outcome);
             }
-            let Some((_, rx)) = &self.waiter else { return false; };
-            let fault = matches!(
-                rx.recv_timeout(std::time::Duration::from_secs(2)),
-                Ok(true)
-            );
-            self.waiter_fault = Some(fault);
-            fault
+            let (_, rx) = self.waiter.as_ref()?;
+            let outcome = rx.recv_timeout(std::time::Duration::from_secs(2)).ok()?;
+            self.waiter_outcome = Some(outcome);
+            Some(outcome)
+        }
+        /// Non-blocking completion probe, used to prove a waiter is still
+        /// parked while a deferred flight is retained.
+        fn waiter_has_completed(&mut self) -> bool {
+            if self.waiter_outcome.is_some() {
+                return true;
+            }
+            let Some((_, rx)) = &self.waiter else { return false };
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.waiter_outcome = Some(outcome);
+                    true
+                }
+                Err(_) => false,
+            }
         }
         fn cleanup(&mut self) -> bool {
+            self.cleanups += 1;
             self.release_worker();
             let worker_ok = self.join_worker();
-            // The quarantined permit is intentionally retained by the faulted
+            // A quarantined permit is intentionally retained by the faulted
             // gate; teardown must not retire it or clear the fault.
-            let permit_ok = worker_ok;
             let waiter_ok = if let Some((waiter, rx)) = self.waiter.take() {
                 // Never join a waiter unless its completion signal arrived.
-                if self.waiter_fault.is_some()
+                if self.waiter_outcome.is_some()
                     || rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok()
                 {
                     waiter.join().is_ok_and(|outcome| outcome.is_ok())
@@ -4792,46 +4882,98 @@ mod whole_step_issuance_tests {
                     drop(waiter);
                     false
                 }
-            } else { true };
-            worker_ok && permit_ok && waiter_ok
+            } else {
+                true
+            };
+            worker_ok && waiter_ok
         }
     }
 
-    impl Drop for P3TestTeardown {
+    impl Drop for WholeStepIssuanceTestTeardown {
         fn drop(&mut self) {
             // Never panic from Drop while another assertion is unwinding.
+            // After an explicit cleanup this only re-checks taken handles,
+            // so threads are still joined exactly once.
             let _ = self.cleanup();
         }
     }
 
-    fn assert_submitting_unknown_unwind_quarantines_resources(
+    /// One parameterized P3–P8 case. The worker walks the same boundary
+    /// sequence as `launch_whole_step_no_sync` (SubmittingUnknown → driver
+    /// launch → IssuedUnfenced → event records → flush → host-gate
+    /// release → FencedInFlight → disarm) over the production
+    /// `BackendIssuedResources` ownership core and the production
+    /// `StackGrowth` MemoryGate, firing the one-shot injection after the
+    /// armed boundary's transition completes. Only the driver launch,
+    /// event record, flush and synchronize attempts are counted
+    /// simulations; every ownership disposition is production code.
+    fn assert_whole_step_injection_unwind(
+        point: WholeStepInjectionPoint,
         host_gated: bool,
         pending_waiter: bool,
     ) {
+        use WholeStepInjectionPoint as Point;
+
+        let expected_phase = match point {
+            Point::P3 | Point::P4 => WholeStepIssuancePhase::SubmittingUnknown,
+            Point::P5 | Point::P6 | Point::P7 => WholeStepIssuancePhase::IssuedUnfenced,
+            Point::P8 => WholeStepIssuancePhase::FencedInFlight,
+        };
+        let expected_launch_calls = usize::from(point != Point::P3);
+        // Production records the done event (host-gated only) and then the
+        // end event; P6 panics with those records attempted, before flush.
+        let expected_record_attempts = match point {
+            Point::P3 | Point::P4 | Point::P5 => 0,
+            Point::P6 | Point::P7 | Point::P8 => {
+                if host_gated {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+        let expected_flush_attempts = usize::from(matches!(point, Point::P7 | Point::P8));
+        // P7/P8 host-gated: the flight guard was already transferred to
+        // deferred retirement, so the gate is not faulted and the flight
+        // retires normally once its predicate completes. P3–P6 host-gated:
+        // the guard is still owned at unwind and quarantines uncertain.
+        let deferred_retires = host_gated && matches!(point, Point::P7 | Point::P8);
+        let gate_faults = host_gated && !deferred_retires;
+
         let issuance = Arc::new(WholeStepIssuance::default());
         let drops = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
         let quarantines = Arc::new(AtomicUsize::new(0));
         let launch_calls = Arc::new(AtomicUsize::new(0));
+        let record_attempts = Arc::new(AtomicUsize::new(0));
+        let flush_attempts = Arc::new(AtomicUsize::new(0));
         let synchronize_attempts = Arc::new(AtomicUsize::new(0));
+        let predicate_polls = Arc::new(AtomicUsize::new(0));
+        let predicate_complete = Arc::new(AtomicBool::new(false));
+        let observed_phase = Arc::new(std::sync::atomic::AtomicU8::new(u8::MAX));
+        let injection = Arc::new(WholeStepInjection::new(point));
         let stack = Arc::new(driver::StackGrowth::default());
         let (worker_ready_tx, worker_ready_rx) = std::sync::mpsc::channel();
         let (worker_continue_tx, worker_continue_rx) = std::sync::mpsc::channel();
+        let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
 
         let worker_issuance = Arc::clone(&issuance);
         let worker_drops = Arc::clone(&drops);
         let worker_quarantines = Arc::clone(&quarantines);
         let worker_stack = Arc::clone(&stack);
         let worker_launch_calls = Arc::clone(&launch_calls);
-        let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
-        let inject_panic = Arc::new(AtomicBool::new(true));
-        let worker_inject_panic = Arc::clone(&inject_panic);
-        let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
+        let worker_record_attempts = Arc::clone(&record_attempts);
+        let worker_flush_attempts = Arc::clone(&flush_attempts);
+        let worker_predicate_polls = Arc::clone(&predicate_polls);
+        let worker_predicate_complete = Arc::clone(&predicate_complete);
+        let worker_observed_phase = Arc::clone(&observed_phase);
+        let worker_injection = Arc::clone(&injection);
 
-        let worker = seismic_threads::spawn("p3-submitting-unknown-worker", move || {
+        let worker = seismic_threads::spawn("whole-step-injection-worker", move || {
             seismic_threads::recoverable(|| {
                 let panic_result = catch_unwind(AssertUnwindSafe(|| {
-                    // This is the production HostGatedFlightGuard backed by the
-                    // production StackGrowth::MemoryGate, not a test sentinel.
+                    // This is the production HostGatedFlightGuard backed by
+                    // the production StackGrowth::MemoryGate, not a test
+                    // sentinel.
                     let host = if host_gated {
                         Some(
                             driver::StackGrowth::begin_host_gated_flight_for_test(&worker_stack)
@@ -4840,56 +4982,101 @@ mod whole_step_issuance_tests {
                     } else {
                         None
                     };
-                    let done = host_gated.then(|| {
-                        P2Sentinel::new(3, &worker_drops, &worker_quarantines)
-                    });
-                    let _guard = BackendIssuedResources::new(
+                    let done = host_gated
+                        .then(|| P2Sentinel::new(3, &worker_drops, &worker_quarantines));
+                    let mut guard = BackendIssuedResources::new(
                         &worker_issuance,
                         P2Sentinel::new(0, &worker_drops, &worker_quarantines),
                         host,
                         P2Sentinel::new(2, &worker_drops, &worker_quarantines),
                         done,
                     );
+                    // Record the phase at the armed boundary, then fire:
+                    // the panic happens only after that boundary's
+                    // transition has completed.
+                    let checkpoint = |boundary: WholeStepInjectionPoint| {
+                        if worker_injection.point() == boundary {
+                            worker_observed_phase
+                                .store(worker_issuance.phase() as u8, Ordering::SeqCst);
+                        }
+                        worker_injection.fire(boundary);
+                    };
                     worker_ready_tx.send(()).expect("test coordinator remains alive");
-                    worker_continue_rx.recv().expect("test teardown releases worker rendezvous");
+                    worker_continue_rx
+                        .recv()
+                        .expect("test teardown releases worker rendezvous");
+
                     assert!(worker_issuance.mark_submitting_unknown());
-                    // Inject immediately after the conservative transition and
-                    // before any graph launch call can occur.
-                    if worker_inject_panic.load(Ordering::SeqCst) {
-                        panic!("P3 deterministic panic after SubmittingUnknown transition");
-                    }
+                    checkpoint(Point::P3);
+                    // The driver may have accepted the launch here; the
+                    // phase has not advanced, so the outcome is ambiguous.
                     worker_launch_calls.fetch_add(1, Ordering::SeqCst);
-                    worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
+                    checkpoint(Point::P4);
+                    assert!(worker_issuance.mark_issued_unfenced());
+                    checkpoint(Point::P5);
+                    if host_gated {
+                        // Done-event record attempt.
+                        worker_record_attempts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    // End-event record attempt.
+                    worker_record_attempts.fetch_add(1, Ordering::SeqCst);
+                    checkpoint(Point::P6);
+                    worker_flush_attempts.fetch_add(1, Ordering::SeqCst);
+                    if host_gated {
+                        // Mirror production: transfer the flight guard and
+                        // done event to deferred retirement before the
+                        // fenced transition. The done sentinel rides in
+                        // the predicate closure, exactly as the production
+                        // done event does.
+                        let flight = guard.host_gated.take().expect("host-gated flight guard");
+                        let done = guard.done_event.take().expect("host-gated done event");
+                        let polls = Arc::clone(&worker_predicate_polls);
+                        let complete = Arc::clone(&worker_predicate_complete);
+                        flight.release_when(move || {
+                            let _retained_done = &done;
+                            polls.fetch_add(1, Ordering::SeqCst);
+                            if complete.load(Ordering::SeqCst) {
+                                driver::EventQueryOutcome::Complete
+                            } else {
+                                driver::EventQueryOutcome::Pending
+                            }
+                        });
+                    }
+                    checkpoint(Point::P7);
+                    assert!(worker_issuance.mark_fenced_in_flight());
+                    checkpoint(Point::P8);
+                    // Backend return: disarm. Unreachable while a point is
+                    // armed, kept so the sequence mirrors production.
+                    guard.disarm();
                 }));
-                assert!(panic_result.is_err());
+                assert!(panic_result.is_err(), "the armed injection point must unwind");
                 let _ = worker_done_tx.send(());
             })
-        }).expect("P3 test worker must start");
+        })
+        .expect("whole-step injection worker must start");
 
-        let mut teardown = P3TestTeardown::new(
-            worker_continue_tx,
-            worker,
-            worker_done_rx,
-        );
+        let mut teardown =
+            WholeStepIssuanceTestTeardown::new(worker_continue_tx, worker, worker_done_rx);
         worker_ready_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("worker must own BackendIssuedResources before waiter starts");
 
         // Start a genuine waiter only after the host-gated flight permit is
         // held. The waiter signals entry before calling the production
-        // changing_memory path; the state counter is the deterministic barrier
-        // proving it has actually reached MemoryGate::wait().
+        // changing_memory path; the state counter is the deterministic
+        // barrier proving it has actually reached MemoryGate::wait().
         let waiter_started = if host_gated && pending_waiter {
             let waiter_stack = Arc::clone(&stack);
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-            let waiter_thread = seismic_threads::spawn("p3-memory-gate-waiter", move || {
+            let waiter_thread = seismic_threads::spawn("whole-step-memory-gate-waiter", move || {
                 seismic_threads::recoverable(|| {
                     started_tx.send(()).expect("test coordinator remains alive");
                     let faulted = waiter_stack.changing_memory_for_test().is_err();
                     acquired_tx.send(faulted).expect("test coordinator remains alive");
                 })
-            }).expect("P3 waiter thread must start");
+            })
+            .expect("whole-step waiter thread must start");
             teardown.set_waiter(waiter_thread, acquired_rx);
             started_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
@@ -4908,60 +5095,249 @@ mod whole_step_issuance_tests {
         };
 
         teardown.release_worker();
-        assert!(teardown.join_worker(), "P3 panic worker must be caught and joined");
+        assert!(teardown.join_worker(), "injection worker must be caught and joined");
+
+        // Phase before unwind (recorded at the armed boundary) and after
+        // cleanup must both be the boundary's phase: Drop never advances
+        // or rewinds issuance.
+        let observed = match observed_phase.load(Ordering::SeqCst) {
+            0 => WholeStepIssuancePhase::Prepared,
+            1 => WholeStepIssuancePhase::SubmittingUnknown,
+            2 => WholeStepIssuancePhase::NotSubmitted,
+            3 => WholeStepIssuancePhase::IssuedUnfenced,
+            4 => WholeStepIssuancePhase::FencedInFlight,
+            5 => WholeStepIssuancePhase::HandedOff,
+            other => panic!("worker never recorded a phase at {point:?} (raw {other})"),
+        };
+        assert_eq!(observed, expected_phase, "phase at the {point:?} boundary before unwind");
+        assert_eq!(issuance.phase(), expected_phase, "phase after {point:?} unwind cleanup");
+        assert!(injection.has_fired(), "the armed point must have fired");
+        // One-shot: firing again, at the armed or any other point, is a
+        // no-op rather than a second panic during cleanup.
+        injection.fire(point);
+        injection.fire(Point::P3);
+        assert!(injection.has_fired());
 
         assert_eq!(
-            issuance.phase(),
-            WholeStepIssuancePhase::SubmittingUnknown,
-            "the injected unwind must occur after the conservative transition"
+            drops[0].load(Ordering::SeqCst),
+            1,
+            "the executable sentinel must be terminalized by quarantine exactly once"
         );
-        assert_eq!(drops[0].load(Ordering::SeqCst), 1,
-            "the executable sentinel must be terminalized by quarantine exactly once");
-        assert_eq!(drops[1].load(Ordering::SeqCst), 0,
-            "the host-gated permit must not be ordinarily dropped");
-        assert_eq!(drops[2].load(Ordering::SeqCst), 0,
-            "the end-event sentinel must be retained, not ordinarily dropped");
-        assert_eq!(drops[3].load(Ordering::SeqCst), 0,
-            "the done-event sentinel must be retained, not ordinarily dropped");
-        assert_eq!(quarantines.load(Ordering::SeqCst), 1,
-            "the executable must enter quarantine exactly once");
-        assert_eq!(launch_calls.load(Ordering::SeqCst), 0, "injection precedes graph launch");
-        assert_eq!(synchronize_attempts.load(Ordering::SeqCst), 0,
-            "quarantine must not attempt a blocking stream synchronization");
-
+        assert_eq!(drops[1].load(Ordering::SeqCst), 0, "no sentinel occupies the flight slot");
+        assert_eq!(
+            drops[2].load(Ordering::SeqCst),
+            0,
+            "the end-event sentinel must be retained, not ordinarily dropped"
+        );
+        assert_eq!(
+            drops[3].load(Ordering::SeqCst),
+            0,
+            "the done-event sentinel must be retained until deferred retirement"
+        );
+        assert_eq!(
+            quarantines.load(Ordering::SeqCst),
+            1,
+            "the executable must enter quarantine exactly once and never return to a pool"
+        );
+        assert_eq!(launch_calls.load(Ordering::SeqCst), expected_launch_calls, "launch attempts");
+        assert_eq!(
+            record_attempts.load(Ordering::SeqCst),
+            expected_record_attempts,
+            "event record attempts"
+        );
+        assert_eq!(
+            flush_attempts.load(Ordering::SeqCst),
+            expected_flush_attempts,
+            "flush attempts"
+        );
+        assert_eq!(
+            synchronize_attempts.load(Ordering::SeqCst),
+            0,
+            "unwind cleanup must never attempt a blocking stream synchronization"
+        );
+        if deferred_retires {
+            assert!(
+                predicate_polls.load(Ordering::SeqCst) >= 1,
+                "release_when must have polled the controlled predicate"
+            );
+        } else {
+            assert_eq!(predicate_polls.load(Ordering::SeqCst), 0, "no deferred predicate exists");
+        }
         if host_gated {
-            assert_eq!(stack.active_host_gated_for_test(), 1,
-                "unwind must retain the real MemoryGate flight permit");
+            assert_eq!(
+                stack.active_host_gated_for_test(),
+                1,
+                "unwind must retain the real MemoryGate flight permit"
+            );
+        } else {
+            assert_eq!(stack.active_host_gated_for_test(), 0, "no flight was begun");
         }
 
-        if waiter_started {
-            assert!(teardown.waiter_received_fault(),
-                "a real changing_memory waiter must wake with the MemoryGate fault after SubmittingUnknown unwind");
+        if waiter_started && gate_faults {
+            assert_eq!(
+                teardown.waiter_outcome(),
+                Some(true),
+                "a real changing_memory waiter must wake with the MemoryGate fault"
+            );
+        }
+        if waiter_started && deferred_retires {
+            assert!(
+                !teardown.waiter_has_completed(),
+                "waiter must stay parked, not fault, while the deferred flight is retained"
+            );
         }
 
-        assert!(teardown.cleanup(),
-            "test teardown must join all threads without retiring the quarantined permit");
-        if host_gated {
-            assert_eq!(stack.active_host_gated_for_test(), 1,
-                "quarantined permit accounting must remain nonzero");
-            assert!(stack.changing_memory_for_test().is_err(),
-                "new changing-memory entrants must fail fast after uncertain submission");
+        if deferred_retires {
+            // The deferred owner is still valid after unwind: completing
+            // the predicate retires the flight normally.
+            predicate_complete.store(true, Ordering::SeqCst);
+            if waiter_started {
+                assert_eq!(
+                    teardown.waiter_outcome(),
+                    Some(false),
+                    "waiter must acquire changing-memory normally after retirement, not fault"
+                );
+            } else {
+                assert!(
+                    stack.changing_memory_for_test().is_ok(),
+                    "changing_memory must prune the completed flight and acquire normally"
+                );
+            }
+            assert_eq!(
+                stack.active_host_gated_for_test(),
+                0,
+                "the deferred flight must retire once its predicate completes"
+            );
+            assert_eq!(
+                drops[3].load(Ordering::SeqCst),
+                1,
+                "the done sentinel must drop exactly once at retirement"
+            );
+            // A further prune trigger must not re-drop or re-quarantine.
+            assert!(stack.changing_memory_for_test().is_ok());
+            assert_eq!(drops[3].load(Ordering::SeqCst), 1, "retirement cleanup is exactly once");
+            assert_eq!(quarantines.load(Ordering::SeqCst), 1);
         }
+
+        assert!(teardown.cleanup(), "test teardown must join all threads exactly once");
+        assert_eq!(teardown.cleanups, 1, "explicit cleanup must run exactly once");
+
+        if gate_faults {
+            assert_eq!(
+                stack.active_host_gated_for_test(),
+                1,
+                "quarantined permit accounting must remain nonzero"
+            );
+            assert!(
+                stack.changing_memory_for_test().is_err(),
+                "new changing-memory entrants must fail fast after uncertain submission"
+            );
+        } else {
+            assert_eq!(stack.active_host_gated_for_test(), 0);
+            assert!(
+                stack.changing_memory_for_test().is_ok(),
+                "an unfaulted gate must keep admitting changing-memory entrants"
+            );
+        }
+        assert_eq!(drops[0].load(Ordering::SeqCst), 1);
+        assert_eq!(drops[2].load(Ordering::SeqCst), 0, "end sentinel stays quarantined");
+        assert_eq!(
+            drops[3].load(Ordering::SeqCst),
+            usize::from(deferred_retires),
+            "done sentinel drops only at deferred retirement"
+        );
+        assert_eq!(quarantines.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn p3_submitting_unknown_unwind_quarantines_non_host_gated_resources() {
-        assert_submitting_unknown_unwind_quarantines_resources(false, false);
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P3, false, false);
     }
 
     #[test]
     fn p3_submitting_unknown_unwind_quarantines_host_gated_resources_without_waiter() {
-        assert_submitting_unknown_unwind_quarantines_resources(true, false);
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P3, true, false);
     }
 
     #[test]
     fn p3_submitting_unknown_unwind_quarantines_host_gated_resources_with_pending_waiter() {
-        assert_submitting_unknown_unwind_quarantines_resources(true, true);
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P3, true, true);
+    }
+
+    #[test]
+    fn p4_graph_launch_boundary_unwind_quarantines_non_host_gated_resources() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P4, false, false);
+    }
+
+    #[test]
+    fn p4_graph_launch_boundary_unwind_quarantines_host_gated_resources_without_waiter() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P4, true, false);
+    }
+
+    #[test]
+    fn p4_graph_launch_boundary_unwind_quarantines_host_gated_resources_with_pending_waiter() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P4, true, true);
+    }
+
+    #[test]
+    fn p5_issued_unfenced_unwind_never_synchronizes_non_host_gated_resources() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P5, false, false);
+    }
+
+    #[test]
+    fn p5_issued_unfenced_unwind_never_synchronizes_host_gated_resources_without_waiter() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P5, true, false);
+    }
+
+    #[test]
+    fn p5_issued_unfenced_unwind_never_synchronizes_host_gated_resources_with_pending_waiter() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P5, true, true);
+    }
+
+    #[test]
+    fn p6_partial_record_unwind_remains_unfenced_non_host_gated_resources() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P6, false, false);
+    }
+
+    #[test]
+    fn p6_partial_record_unwind_remains_unfenced_host_gated_resources_without_waiter() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P6, true, false);
+    }
+
+    #[test]
+    fn p6_partial_record_unwind_remains_unfenced_host_gated_resources_with_pending_waiter() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P6, true, true);
+    }
+
+    #[test]
+    fn p7_issued_unfenced_unwind_before_fence_quarantines_non_host_gated_resources() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P7, false, false);
+    }
+
+    #[test]
+    fn p7_host_gate_release_before_fenced_unwind_retains_flight_without_waiter() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P7, true, false);
+    }
+
+    #[test]
+    fn p7_host_gate_release_before_fenced_unwind_retains_flight_with_pending_waiter() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P7, true, true);
+    }
+
+    #[test]
+    fn p8_fenced_before_backend_return_unwind_quarantines_non_host_gated_resources() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P8, false, false);
+    }
+
+    #[test]
+    fn p8_fenced_before_backend_return_unwind_quarantines_host_gated_resources_without_waiter() {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P8, true, false);
+    }
+
+    #[test]
+    fn p8_fenced_before_backend_return_unwind_quarantines_host_gated_resources_with_pending_waiter(
+    ) {
+        assert_whole_step_injection_unwind(WholeStepInjectionPoint::P8, true, true);
     }
 
     #[test]
