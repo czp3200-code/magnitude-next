@@ -7,7 +7,8 @@
 
 pub use crate::driver::DriverError;
 use crate::driver::{
-    BatchMemOpNodeParams, Context, Driver, Handle, KernelNodeParams, Memcpy3DParams, StreamMemOp,
+    BatchMemOpNodeParams, Context, Driver, Handle, KernelNodeParams, Memcpy3DParams,
+    MemoryGateFault, StreamMemOp,
     WordOperation,
 };
 use std::ffi::{c_int, c_uint, c_void, CString};
@@ -80,7 +81,9 @@ impl Drop for PeerMappedView {
                 let Ok(_current) = context.enter() else {
                     return false;
                 };
-                let _changing = context.changing_memory();
+                let Ok(_changing) = context.changing_memory() else {
+                    return false;
+                };
                 unsafe {
                     driver
                         .check((driver.host_unregister)(host.cast()), "peer host unregister")
@@ -299,7 +302,10 @@ impl PeerContext {
     /// Allocate `bytes` of device memory (`cuMemAlloc_v2`) on this context.
     pub fn alloc_device(&self, bytes: usize) -> Result<PeerDeviceBuffer, DriverError> {
         let _current = self.context.enter()?;
-        let _changing = self.context.changing_memory();
+        let _changing = self
+            .context
+            .changing_memory()
+            .map_err(MemoryGateFault::into_driver_error)?;
         let mut ptr = 0u64;
         unsafe {
             self.context.driver.check(
@@ -367,7 +373,10 @@ impl PeerContext {
         flags: c_uint,
     ) -> Result<PortableMapped, DriverError> {
         let _current = self.context.enter()?;
-        let _changing = self.context.changing_memory();
+        let _changing = self
+            .context
+            .changing_memory()
+            .map_err(MemoryGateFault::into_driver_error)?;
         let alloc_bytes = bytes.max(1);
         if flags == CU_MEMHOSTALLOC_PORTABLE_DEVICEMAP {
             if let Some(mapping) =
@@ -430,7 +439,10 @@ impl PeerContext {
             description: "PTX source contains interior NUL byte".into(),
         })?;
         let _current = self.context.enter()?;
-        let _changing = self.context.changing_memory();
+        let _changing = self
+            .context
+            .changing_memory()
+            .map_err(MemoryGateFault::into_driver_error)?;
         let mut raw = std::ptr::null_mut();
         unsafe {
             self.context.driver.check(
@@ -799,9 +811,10 @@ impl PeerDeviceBuffer {
 impl Drop for PeerDeviceBuffer {
     fn drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
-            let _changing = self.context.changing_memory();
-            unsafe {
-                (self.context.driver.free)(self.ptr);
+            if let Ok(_changing) = self.context.changing_memory() {
+                unsafe {
+                    (self.context.driver.free)(self.ptr);
+                }
             }
         }
     }
@@ -863,7 +876,10 @@ impl PortableMapped {
                         .into(),
                 })?;
                 let _current = ctx.context.enter()?;
-                let _changing = ctx.context.changing_memory();
+                let _changing = ctx
+                    .context
+                    .changing_memory()
+                    .map_err(MemoryGateFault::into_driver_error)?;
                 let view_ptr = view.as_ptr();
                 let view_len = view.mapped_len();
                 unsafe {
@@ -938,9 +954,10 @@ impl Drop for PortableMapped {
         match std::mem::replace(&mut self.backing, PortableMappedBacking::Quarantined) {
             PortableMappedBacking::CudaHostAlloc => {
                 if let Ok(_current) = self.context.enter() {
-                    let _changing = self.context.changing_memory();
-                    unsafe {
-                        (self.context.driver.free_host)(self.host.cast());
+                    if let Ok(_changing) = self.context.changing_memory() {
+                        unsafe {
+                            (self.context.driver.free_host)(self.host.cast());
+                        }
                     }
                 }
             }
@@ -954,7 +971,9 @@ impl Drop for PortableMapped {
                         let Ok(_current) = context.enter() else {
                             return false;
                         };
-                        let _changing = context.changing_memory();
+                        let Ok(_changing) = context.changing_memory() else {
+                    return false;
+                };
                         unsafe {
                             driver
                                 .check((driver.host_unregister)(host.cast()), "host unregister")
@@ -1008,9 +1027,10 @@ impl PeerModule {
 impl Drop for PeerModule {
     fn drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
-            let _changing = self.context.changing_memory();
-            unsafe {
-                (self.context.driver.module_unload)(self.raw);
+            if let Ok(_changing) = self.context.changing_memory() {
+                unsafe {
+                    (self.context.driver.module_unload)(self.raw);
+                }
             }
         }
     }
@@ -1292,7 +1312,10 @@ impl PeerGraph {
                 description: "CUDA driver lacks cuGraphInstantiateWithFlags".into(),
             })?;
         let _current = self.context.enter()?;
-        let _changing = self.context.changing_memory();
+        let _changing = self
+            .context
+            .changing_memory()
+            .map_err(MemoryGateFault::into_driver_error)?;
         let mut raw = std::ptr::null_mut();
         unsafe {
             self.context.driver.check(
@@ -1442,9 +1465,10 @@ impl Drop for PeerGraphExec {
         if let (Some(destroy), Ok(_current)) =
             (self.context.driver.graph_exec_destroy, self.context.enter())
         {
-            let _changing = self.context.changing_memory();
-            unsafe {
-                destroy(self.raw);
+            if let Ok(_changing) = self.context.changing_memory() {
+                unsafe {
+                    destroy(self.raw);
+                }
             }
         }
     }

@@ -821,7 +821,7 @@ extern "C" __global__ void sum(const unsigned long long* data, unsigned long lon
         // (`HostWord::wake_after`) while a host-gated flight guard is active.
         let mut seen_raw = std::collections::HashSet::new();
         {
-            let _gated = device.begin_host_gated_flight();
+            let _gated = device.begin_host_gated_flight().unwrap();
             for step in 1u32..=80 {
                 let ev = queue.copy_event(&items, step * 2 - 1).unwrap();
                 seen_raw.insert(ev.raw() as usize);

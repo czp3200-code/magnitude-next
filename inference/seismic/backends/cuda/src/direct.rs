@@ -2301,11 +2301,16 @@ impl DirectBatch {
     /// Acquire a host-gated flight permit for this batch before issuing direct
     /// stream-ordered work that waits on a host signal (such as an in-kernel
     /// spinning park).
-    pub fn mark_host_gated(&mut self) {
-        self.has_host_gated_work = true;
+    pub fn mark_host_gated(&mut self) -> Result<(), ExecutionError> {
         if self.host_gated.is_none() {
-            self.host_gated = Some(self.device.begin_host_gated_flight());
+            self.host_gated = Some(
+                self.device
+                    .begin_host_gated_flight()
+                    .map_err(submission)?,
+            );
         }
+        self.has_host_gated_work = true;
+        Ok(())
     }
 
     /// Whether this batch has issued or been marked for any host-gated work
@@ -2508,7 +2513,11 @@ impl DirectBatch {
                 .event_pool()
                 .acquire_stream_sync(self.stream.context())
                 .map_err(submission)?;
-            self.host_gated = Some(self.device.begin_host_gated_flight());
+            self.host_gated = Some(
+                self.device
+                    .begin_host_gated_flight()
+                    .map_err(submission)?,
+            );
             Some(unblocked)
         } else {
             None
@@ -2577,7 +2586,7 @@ impl DirectBatch {
     /// onto this batch's stream (used by the direct-launch fallback path).
     pub fn external_op(&mut self, op: &DirectExternalOp) -> Result<(), ExecutionError> {
         if op.is_host_gated() {
-            self.mark_host_gated();
+            self.mark_host_gated()?;
         }
         self.ensure_started()?;
         let context = self.device.context();
@@ -2714,7 +2723,11 @@ impl DirectBatch {
         let is_host_gated = graph.is_host_gated();
         let acquired_host_gated = is_host_gated && self.host_gated.is_none();
         if acquired_host_gated {
-            self.host_gated = Some(self.device.begin_host_gated_flight());
+            self.host_gated = Some(
+                self.device
+                    .begin_host_gated_flight()
+                    .map_err(submission)?,
+            );
         }
         if let Err(err) = graph.exec.raw().launch(&self.stream) {
             if acquired_host_gated {
@@ -2839,7 +2852,15 @@ impl DirectBatch {
                     .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
             }
         }
-        let host_gated = graph.host_gated.then(|| device.begin_host_gated_flight());
+        let host_gated = if graph.host_gated {
+            Some(
+                device
+                    .begin_host_gated_flight()
+                    .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?,
+            )
+        } else {
+            None
+        };
         let done_event = if host_gated.is_some() {
             Some(
                 pool.acquire_stream_sync(device.context())
@@ -4774,9 +4795,10 @@ mod whole_step_issuance_tests {
                     // This is the production HostGatedFlightGuard backed by the
                     // production StackGrowth::MemoryGate, not a test sentinel.
                     let host = if host_gated {
-                        Some(driver::StackGrowth::begin_host_gated_flight_for_test(
-                            &worker_stack,
-                        ))
+                        Some(
+                            driver::StackGrowth::begin_host_gated_flight_for_test(&worker_stack)
+                                .expect("test gate starts unfaulted"),
+                        )
                     } else {
                         None
                     };
@@ -4827,7 +4849,9 @@ mod whole_step_issuance_tests {
             let waiter_thread = seismic_threads::spawn("p3-memory-gate-waiter", move || {
                 seismic_threads::recoverable(|| {
                     started_tx.send(()).expect("test coordinator remains alive");
-                    let _changing = waiter_stack.changing_memory_for_test();
+                    let _changing = waiter_stack
+                        .changing_memory_for_test()
+                        .expect("test gate remains unfaulted in this commit");
                     acquired_tx.send(()).expect("test coordinator remains alive");
                 })
             }).expect("P3 waiter thread must start");

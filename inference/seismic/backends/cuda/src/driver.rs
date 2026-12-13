@@ -18,7 +18,7 @@ use libloading::Library;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr};
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -42,6 +42,21 @@ pub(crate) enum EventQueryOutcome {
 pub(crate) struct MemoryGateFault {
     pub(crate) flight_id: HostGatedFlightId,
     pub(crate) error: DriverError,
+}
+
+impl MemoryGateFault {
+    /// Convert to the backend's existing typed driver error without losing
+    /// the flight identity or the original operation/code/description.
+    pub(crate) fn into_driver_error(self) -> DriverError {
+        DriverError {
+            operation: self.error.operation,
+            code: self.error.code,
+            description: format!(
+                "MemoryGate faulted on host-gated flight {}: {}",
+                self.flight_id, self.error.description
+            ),
+        }
+    }
 }
 
 struct DeferredFlight {
@@ -92,6 +107,10 @@ struct MemoryGate {
     /// (such as `EventPool` drop/release) can defer `cuEventDestroy_v2`
     /// without touching the gate mutex while a host-gated flight is active.
     active_host_gated: AtomicU32,
+    /// Lock-free mirror of `state.fault.is_some()`. Once set it never clears:
+    /// a faulted gate conservatively reports an active flight forever, so
+    /// event destruction and other unsafe teardown remain deferred.
+    faulted: AtomicBool,
 }
 
 impl MemoryGate {
@@ -119,6 +138,7 @@ impl MemoryGate {
                         });
                     }
                     state.quarantined_flights.push(flight);
+                    self.faulted.store(true, AtomicOrdering::Release);
                     faulted = true;
                 }
             }
@@ -184,10 +204,17 @@ impl HostGatedFlightGuard {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
-            state.deferred_flights.push_back(DeferredFlight {
+            let flight = DeferredFlight {
                 id: self.id,
                 poll: Box::new(poll),
-            });
+            };
+            if state.fault.is_some() {
+                // The gate is already isolated; never poll or drop another
+                // completion owner whose device state cannot be trusted.
+                state.quarantined_flights.push(flight);
+            } else {
+                state.deferred_flights.push_back(flight);
+            }
             let retired = gate.prune_deferred_locked(&mut state);
             // Wake any `changing_memory()` waiter that entered indefinite
             // `wait()` while `deferred_flights` was empty so it transitions to
@@ -868,7 +895,7 @@ impl Context {
     /// another's free reads as less taken, at least nothing (the work only
     /// takes).
     fn taken_by<T>(&self, work: impl FnOnce() -> Result<T, DriverError>) -> Result<(T, u64), DriverError> {
-        let _measuring = self.changing_memory();
+        let _measuring = self.changing_memory().map_err(MemoryGateFault::into_driver_error)?;
         let _current = self.enter()?;
         let driver = &self.driver;
         let free = || {
@@ -891,7 +918,7 @@ impl Context {
     /// device in the process, and never while a compute stream has an
     /// unresolved host-signaled `WAIT_VALUE_32` gate in flight (which would
     /// deadlock inside `libcuda.so`'s context lock).
-    pub(crate) fn changing_memory(&self) -> ChangingMemoryGuard<'_> {
+    pub(crate) fn changing_memory(&self) -> Result<ChangingMemoryGuard<'_>, MemoryGateFault> {
         self.stack.changing_memory()
     }
 
@@ -901,7 +928,9 @@ impl Context {
     /// holds an un-deferred permit), then blocks subsequent `changing_memory()`
     /// calls until this guard is dropped (or its deferred completion predicate
     /// retires).
-    pub(crate) fn begin_host_gated_flight(&self) -> HostGatedFlightGuard {
+    pub(crate) fn begin_host_gated_flight(
+        &self,
+    ) -> Result<HostGatedFlightGuard, MemoryGateFault> {
         StackGrowth::begin_host_gated_flight(&self.stack)
     }
 
@@ -909,6 +938,9 @@ impl Context {
     /// `WAIT_VALUE_32` gate is currently active on this device.
     pub(crate) fn has_active_host_gated_flight(&self) -> bool {
         let gate = &self.stack.memory_gate;
+        if gate.faulted.load(AtomicOrdering::Acquire) {
+            return true;
+        }
         if gate.active_host_gated.load(AtomicOrdering::Acquire) == 0 {
             return false;
         }
@@ -918,7 +950,8 @@ impl Context {
             Vec::new()
         };
         drop(retired);
-        gate.active_host_gated.load(AtomicOrdering::Acquire) > 0
+        gate.faulted.load(AtomicOrdering::Acquire)
+            || gate.active_host_gated.load(AtomicOrdering::Acquire) > 0
     }
 
     /// Charge the driver memory of this context's device that no
@@ -1175,12 +1208,14 @@ impl StackGrowth {
     #[cfg(test)]
     pub(crate) fn begin_host_gated_flight_for_test(
         self: &Arc<Self>,
-    ) -> HostGatedFlightGuard {
+    ) -> Result<HostGatedFlightGuard, MemoryGateFault> {
         Self::begin_host_gated_flight(self)
     }
 
     #[cfg(test)]
-    pub(crate) fn changing_memory_for_test(&self) -> ChangingMemoryGuard<'_> {
+    pub(crate) fn changing_memory_for_test(
+        &self,
+    ) -> Result<ChangingMemoryGuard<'_>, MemoryGateFault> {
         self.changing_memory()
     }
 
@@ -1217,7 +1252,7 @@ impl StackGrowth {
         gate.changed.notify_all();
     }
 
-    fn changing_memory(&self) -> ChangingMemoryGuard<'_> {
+    fn changing_memory(&self) -> Result<ChangingMemoryGuard<'_>, MemoryGateFault> {
         let gate = &self.memory_gate;
         let mut state = gate
             .state
@@ -1234,6 +1269,11 @@ impl StackGrowth {
                     .lock()
                     .expect("a device's driver memory gate lock is never poisoned");
                 continue;
+            }
+            if let Some(fault) = state.fault.clone() {
+                state.changing_memory_waiting -= 1;
+                gate.changed.notify_all();
+                return Err(fault);
             }
             if !state.changing_memory_active && state.active_host_gated == 0 {
                 break;
@@ -1254,10 +1294,12 @@ impl StackGrowth {
         state.changing_memory_waiting -= 1;
         state.changing_memory_active = true;
         drop(state);
-        ChangingMemoryGuard { gate }
+        Ok(ChangingMemoryGuard { gate })
     }
 
-    fn begin_host_gated_flight(self: &Arc<Self>) -> HostGatedFlightGuard {
+    fn begin_host_gated_flight(
+        self: &Arc<Self>,
+    ) -> Result<HostGatedFlightGuard, MemoryGateFault> {
         let gate = &self.memory_gate;
         let me = std::thread::current().id();
         let retired = {
@@ -1265,9 +1307,7 @@ impl StackGrowth {
                 .state
                 .lock()
                 .expect("a device's driver memory gate lock is never poisoned");
-            while state.changing_memory_active
-                || (state.changing_memory_waiting > 0 && !state.unreleased_owners.contains(&me))
-            {
+            loop {
                 let pruned = gate.prune_deferred_locked(&mut state);
                 if !pruned.is_empty() {
                     drop(state);
@@ -1278,12 +1318,21 @@ impl StackGrowth {
                         .expect("a device's driver memory gate lock is never poisoned");
                     continue;
                 }
+                if let Some(fault) = state.fault.clone() {
+                    gate.changed.notify_all();
+                    return Err(fault);
+                }
+                if !state.changing_memory_active
+                    && (state.changing_memory_waiting == 0
+                        || state.unreleased_owners.contains(&me))
+                {
+                    break;
+                }
                 state = gate
                     .changed
                     .wait(state)
                     .expect("a device's driver memory gate lock is never poisoned");
             }
-            let pruned = gate.prune_deferred_locked(&mut state);
             let id = state.next_flight_id;
             state.next_flight_id = state
                 .next_flight_id
@@ -1293,15 +1342,14 @@ impl StackGrowth {
             state.unreleased_owners.push(me);
             gate.active_host_gated
                 .store(state.active_host_gated, AtomicOrdering::Release);
-            (pruned, id)
+            id
         };
-        drop(retired.0);
-        HostGatedFlightGuard {
+        Ok(HostGatedFlightGuard {
             stack: Arc::clone(self),
-            id: retired.1,
+            id: retired,
             owner: me,
             released: false,
-        }
+        })
     }
 }
 
@@ -1628,7 +1676,9 @@ impl Allocation {
         let _current = context.enter()?;
         let mut pointer = 0;
         unsafe {
-            let _changing = context.changing_memory();
+            let _changing = context
+                .changing_memory()
+                .map_err(MemoryGateFault::into_driver_error)?;
             context.driver.check(
                 (context.driver.allocate)(&mut pointer, bytes.max(1)),
                 "allocation",
@@ -1847,7 +1897,10 @@ impl ManagedBlock {
             let driver = &context.driver;
             let managed = {
                 let _current = context.enter().map_err(failed)?;
-                let _changing = context.changing_memory();
+                let _changing = context
+                    .changing_memory()
+                    .map_err(MemoryGateFault::into_driver_error)
+                    .map_err(failed)?;
                 let mut base = 0u64;
                 unsafe {
                     driver.check(
@@ -1900,7 +1953,10 @@ impl Drop for Managed {
             tracing::warn!("CUDA managed block drop: failed to enter context; skipping teardown");
             return;
         };
-        let _changing = self.context.changing_memory();
+        let Ok(_changing) = self.context.changing_memory() else {
+            tracing::warn!("CUDA managed block drop: MemoryGate faulted; skipping teardown");
+            return;
+        };
         unsafe {
             if let Err(error) = self.context.driver.check((self.context.driver.free)(self.base), "managed free") {
                 tracing::warn!("CUDA managed block drop: {error}");
@@ -1989,7 +2045,10 @@ impl HostNodeBlock {
             let set_access = memory_management_symbol(driver.set_access).map_err(failed)?;
             let node = {
                 let _current = context.enter().map_err(failed)?;
-                let _changing = context.changing_memory();
+                let _changing = context
+                    .changing_memory()
+                    .map_err(MemoryGateFault::into_driver_error)
+                    .map_err(failed)?;
                 let mut base = 0u64;
                 unsafe {
                     driver.check(reserve(&mut base, whole_usize, gran_usize, 0, 0), "address reservation")
@@ -2072,7 +2131,10 @@ impl Drop for HostNode {
             tracing::warn!("CUDA host-node block drop: failed to enter context; skipping teardown");
             return;
         };
-        let _changing = self.context.changing_memory();
+        let Ok(_changing) = self.context.changing_memory() else {
+            tracing::warn!("CUDA host-node block drop: MemoryGate faulted; skipping teardown");
+            return;
+        };
         unsafe {
             if let Err(error) = driver.check(unmap(self.base, self.bytes), "unmap") {
                 tracing::warn!("CUDA host-node block drop: {error}");
@@ -3122,7 +3184,10 @@ impl Graph {
         let _current = self.context.enter()?;
         let mut raw = std::ptr::null_mut();
         unsafe {
-            let _changing = self.context.changing_memory();
+            let _changing = self
+                .context
+                .changing_memory()
+                .map_err(MemoryGateFault::into_driver_error)?;
             self.context.driver.check(
                 instantiate(&mut raw, self.raw, 0),
                 "kernel graph instantiation",
@@ -3311,9 +3376,10 @@ impl Drop for GraphExec {
         if let (Some(destroy), Ok(_current)) =
             (self.context.driver.graph_exec_destroy, self.context.enter())
         {
-            let _changing = self.context.changing_memory();
-            unsafe {
-                destroy(self.raw);
+            if let Ok(_changing) = self.context.changing_memory() {
+                unsafe {
+                    destroy(self.raw);
+                }
             }
         }
     }
@@ -3370,7 +3436,10 @@ impl Mapped {
         let failed = || crate::executor::allocation_error(bytes as u64, || seismic_compiler::errors::RefusalReading::Host);
         let _current = context.enter().map_err(failed())?;
         let mut host = std::ptr::null_mut();
-        let changing = context.changing_memory();
+        let changing = context
+            .changing_memory()
+            .map_err(MemoryGateFault::into_driver_error)
+            .map_err(failed())?;
         unsafe {
             context
                 .driver
@@ -3437,9 +3506,10 @@ impl Mapped {
 impl Drop for Mapped {
     fn drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
-            let _changing = self.context.changing_memory();
-            unsafe {
-                (self.context.driver.free_host)(self.host.cast());
+            if let Ok(_changing) = self.context.changing_memory() {
+                unsafe {
+                    (self.context.driver.free_host)(self.host.cast());
+                }
             }
         }
     }
@@ -3506,7 +3576,10 @@ impl Pinned {
         let _current = context.enter().map_err(failed())?;
         let mut pointer = std::ptr::null_mut();
         unsafe {
-            let _changing = context.changing_memory();
+            let _changing = context
+            .changing_memory()
+            .map_err(MemoryGateFault::into_driver_error)
+            .map_err(failed())?;
             context
                 .driver
                 .check(
@@ -3562,9 +3635,10 @@ impl Drop for Pinned {
         // staging allocation. Driver teardown/device loss is the only path
         // where entering the context may fail; free is then best-effort.
         if let Ok(_current) = self.context.enter() {
-            let _changing = self.context.changing_memory();
-            unsafe {
-                (self.context.driver.free_host)(self.pointer.cast());
+            if let Ok(_changing) = self.context.changing_memory() {
+                unsafe {
+                    (self.context.driver.free_host)(self.pointer.cast());
+                }
             }
         }
     }
@@ -3573,11 +3647,12 @@ impl Drop for Pinned {
 impl Drop for Allocation {
     fn drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
-            unsafe {
-                let _changing = self.context.changing_memory();
-                (self.context.driver.free)(self.pointer);
+            if let Ok(_changing) = self.context.changing_memory() {
+                unsafe {
+                    (self.context.driver.free)(self.pointer);
+                }
+                self.context.driver_freed(self.bytes.max(1) as u64);
             }
-            self.context.driver_freed(self.bytes.max(1) as u64);
         }
     }
 }
@@ -3602,11 +3677,12 @@ impl DropInChange for ModuleInner {
     /// The unload and the free of its bytes are one change.
     fn before_drop(&mut self) {
         if let Ok(_current) = self.context.enter() {
-            unsafe {
-                let _changing = self.context.changing_memory();
-                (self.context.driver.module_unload)(self.raw);
+            if let Ok(_changing) = self.context.changing_memory() {
+                unsafe {
+                    (self.context.driver.module_unload)(self.raw);
+                }
+                self.context.driver_freed(self.taken);
             }
-            self.context.driver_freed(self.taken);
         }
     }
 }
@@ -4358,7 +4434,7 @@ mod tests {
 
         let stack = Arc::new(StackGrowth::default());
         let flight0_done = Arc::new(AtomicBool::new(false));
-        let guard0 = StackGrowth::begin_host_gated_flight(&stack);
+        let guard0 = StackGrowth::begin_host_gated_flight(&stack).unwrap();
 
         // Background thread enters `changing_memory()` while `deferred_flights`
         // is empty and blocks with `changing_memory_waiting == 1`.
@@ -4367,7 +4443,7 @@ mod tests {
         let mem_stack = Arc::clone(&stack);
         let mem_thread = std::thread::spawn(move || {
             let _ = mem_entered_tx.send(());
-            let _changing = mem_stack.changing_memory();
+            let _changing = mem_stack.changing_memory().unwrap();
             let _ = mem_done_tx.send(());
         });
         mem_entered_rx.recv().unwrap();
@@ -4401,7 +4477,7 @@ mod tests {
         let (flight1_tx, flight1_rx) = mpsc::channel();
         let f1_stack = Arc::clone(&stack);
         let f1_thread = std::thread::spawn(move || {
-            let guard1 = StackGrowth::begin_host_gated_flight(&f1_stack);
+            let guard1 = StackGrowth::begin_host_gated_flight(&f1_stack).unwrap();
             drop(guard1);
             let _ = flight1_tx.send(());
         });
@@ -4440,12 +4516,12 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let worker_stack = Arc::clone(&stack);
         let worker = std::thread::spawn(move || {
-            let guard1 = StackGrowth::begin_host_gated_flight(&worker_stack);
+            let guard1 = StackGrowth::begin_host_gated_flight(&worker_stack).unwrap();
 
             let (mem_done_tx, mem_done_rx) = mpsc::channel();
             let mem_stack = Arc::clone(&worker_stack);
             let mem_thread = std::thread::spawn(move || {
-                let _changing = mem_stack.changing_memory();
+                let _changing = mem_stack.changing_memory().unwrap();
                 let _ = mem_done_tx.send(());
             });
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -4459,7 +4535,7 @@ mod tests {
 
             // Re-entrant acquisition on the same thread must not block behind
             // the waiting `changing_memory()` call.
-            let guard2 = StackGrowth::begin_host_gated_flight(&worker_stack);
+            let guard2 = StackGrowth::begin_host_gated_flight(&worker_stack).unwrap();
             drop(guard2);
             drop(guard1);
 
@@ -4492,7 +4568,7 @@ mod tests {
         }
 
         let stack = Arc::new(StackGrowth::default());
-        let guard = StackGrowth::begin_host_gated_flight(&stack);
+        let guard = StackGrowth::begin_host_gated_flight(&stack).unwrap();
         let flight_id = guard.id;
         let drops = Arc::new(AtomicUsize::new(0));
         let sentinel = DropSentinel(Arc::clone(&drops));
@@ -4533,10 +4609,70 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test starts threads of its own"
+    )]
+    fn memory_gate_fault_wakes_waiters_and_rejects_new_entrants() {
+        use std::sync::mpsc;
+
+        let stack = Arc::new(StackGrowth::default());
+        let guard = StackGrowth::begin_host_gated_flight(&stack).unwrap();
+        let flight_id = guard.id;
+
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let waiter_stack = Arc::clone(&stack);
+        let waiter = std::thread::spawn(move || {
+            let result = waiter_stack.changing_memory().map(|_| ());
+            let _ = waiter_tx.send(result);
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while stack.memory_gate.state.lock().unwrap().changing_memory_waiting == 0 {
+            assert!(std::time::Instant::now() < deadline, "waiter never entered MemoryGate");
+            std::thread::yield_now();
+        }
+
+        guard.release_when(|| {
+            EventQueryOutcome::UnknownError(DriverError {
+                operation: "event query",
+                code: 999,
+                description: "synthetic unknown completion".into(),
+            })
+        });
+
+        let expected = MemoryGateFault {
+            flight_id,
+            error: DriverError {
+                operation: "event query",
+                code: 999,
+                description: "synthetic unknown completion".into(),
+            },
+        };
+        assert_eq!(
+            waiter_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("fault must wake the existing changing-memory waiter"),
+            Err(expected.clone())
+        );
+        waiter.join().unwrap();
+        assert!(stack.memory_gate.faulted.load(AtomicOrdering::Acquire));
+        assert_eq!(stack.changing_memory().map(|_| ()), Err(expected.clone()));
+        assert_eq!(
+            StackGrowth::begin_host_gated_flight(&stack).map(|_| ()),
+            Err(expected)
+        );
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            1,
+            "fault isolation must keep the quarantined flight accounted active"
+        );
+    }
+
+    #[test]
     fn memory_gate_forgetting_host_gated_guard_keeps_flight_count_positive() {
         let stack = Arc::new(StackGrowth::default());
-        let g1 = StackGrowth::begin_host_gated_flight(&stack);
-        let g2 = StackGrowth::begin_host_gated_flight(&stack);
+        let g1 = StackGrowth::begin_host_gated_flight(&stack).unwrap();
+        let g2 = StackGrowth::begin_host_gated_flight(&stack).unwrap();
         assert_eq!(
             stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
             2

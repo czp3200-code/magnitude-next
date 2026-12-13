@@ -252,7 +252,9 @@ pub(super) fn encode_moves(
     address: impl Fn(&Arc<Allocation>, u64) -> u64,
 ) -> Result<Committed, ExecutionError> {
     use super::moves::MoveStep;
-    let _no_host_gated = device.drain_host_gated_flights();
+    let _no_host_gated = device
+        .drain_host_gated_flights()
+        .map_err(|error| ExecutionError::SubmissionFailed(error.to_string()))?;
     let mut batch = DirectBatch::unobserved(device, NativeStream::Compute)?;
     follow_fences(&mut batch, after)?;
     for (index, step) in steps.iter().enumerate() {
@@ -436,7 +438,7 @@ fn issue(
         // for sequences carrying native timelines) or the timed fallback, so
         // `batch.mark_host_gated()` preserves WDDM driver-memory exclusion even
         // when accompanying external ops are ungated copies.
-        batch.mark_host_gated();
+        batch.mark_host_gated().map_err(CallError::Execution)?;
     }
     if list.has_cuda_external_ops() {
         return issue_whole_sequence(
@@ -468,7 +470,7 @@ fn issue(
                         SegmentWork::Empty => {}
                         SegmentWork::Direct { calls, host_gated } => {
                             if *host_gated {
-                                batch.mark_host_gated();
+                                batch.mark_host_gated().map_err(CallError::Execution)?;
                             }
                             launch_direct_segment(batch, list, calls.clone(), &encoded)?
                         }

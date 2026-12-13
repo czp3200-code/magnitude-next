@@ -19,7 +19,7 @@
 //! node 2 of a device on node 0, and an EPYC 7313's over nodes 0-3 of one on
 //! node 1, read as fast as host-NUMA allocations of the device's node).
 
-use crate::driver::{Context, DriverError};
+use crate::driver::{Context, DriverError, MemoryGateFault};
 use seismic_compiler::errors::{ExecutionError, RefusalReading};
 use seismic_memory::entry::{Backed, Entry, Wiring};
 use seismic_memory::{HostBlock, PageSize};
@@ -86,7 +86,10 @@ impl RegisteredBlock {
             let _current = context.enter().map_err(failed)?;
             let base: *mut c_void = block.base().as_ptr().cast();
             {
-                let _changing = context.changing_memory();
+                let _changing = context
+                    .changing_memory()
+                    .map_err(MemoryGateFault::into_driver_error)
+                    .map_err(failed)?;
                 unsafe { driver.check((driver.host_register)(base, whole_usize, HOST_REGISTER), "host register") }.map_err(failed)?;
             }
             context.record_registered_host_bytes(whole);
@@ -143,7 +146,12 @@ fn try_unregister(context: &Context, base: *mut c_void) -> bool {
         );
         return false;
     };
-    let _changing = context.changing_memory();
+    let Ok(_changing) = context.changing_memory() else {
+        tracing::warn!(
+            "CUDA registered host block drop: MemoryGate faulted; skipping unregistration and leaking host pages"
+        );
+        return false;
+    };
     let driver = &context.driver;
     if let Err(error) = unsafe { driver.check((driver.host_unregister)(base), "host unregister") } {
         tracing::warn!("CUDA registered host block drop: {error}; leaking host pages");

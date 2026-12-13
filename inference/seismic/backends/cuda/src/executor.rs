@@ -444,16 +444,22 @@ impl Device {
 
     /// Acquire a shared permit before submitting a compute-stream flight that
     /// may park on a host-signaled `WAIT_VALUE_32` gate.
-    pub(crate) fn begin_host_gated_flight(&self) -> crate::driver::HostGatedFlightGuard {
-        self.context.begin_host_gated_flight()
+    pub(crate) fn begin_host_gated_flight(
+        &self,
+    ) -> Result<crate::driver::HostGatedFlightGuard, DriverError> {
+        self.context
+            .begin_host_gated_flight()
+            .map_err(crate::driver::MemoryGateFault::into_driver_error)
     }
 
     /// Wait until every active host-gated `WAIT_VALUE_32` flight on the compute
     /// stream has completed before submitting compute-stream slab moves
     /// (`Slots::adopt` -> `encode_moves`), so an unordered transfer's
     /// `wait_adopted()` can never block behind a parked `WAIT_VALUE_32` gate.
-    pub fn drain_host_gated_flights(&self) -> impl Drop + '_ {
-        self.context.changing_memory()
+    pub fn drain_host_gated_flights(&self) -> Result<impl Drop + '_, DriverError> {
+        self.context
+            .changing_memory()
+            .map_err(crate::driver::MemoryGateFault::into_driver_error)
     }
 
     /// The device's memory as a refusal reads it ([`device_free`]).
