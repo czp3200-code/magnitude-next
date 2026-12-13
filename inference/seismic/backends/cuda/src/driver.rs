@@ -181,6 +181,8 @@ impl MemoryGate {
                 outcomes.push((flight, outcome));
             }
 
+            let mut pending_retained = 0usize;
+            let mut arrivals_during_poll = false;
             let retired = {
                 let mut state = self.lock_state();
                 let mut retired = Vec::new();
@@ -212,6 +214,8 @@ impl MemoryGate {
                 } else {
                     // Older pending flights stay ahead of arrivals inserted
                     // while this batch was polling outside the mutex.
+                    arrivals_during_poll = !state.deferred_flights.is_empty();
+                    pending_retained = pending.len();
                     pending.append(&mut state.deferred_flights);
                     state.deferred_flights = pending;
                 }
@@ -263,11 +267,18 @@ impl MemoryGate {
                 }
             }
 
+            // Loop only to claim flights that arrived during this batch and
+            // have not been polled yet. Pending flights from this batch must
+            // not be re-polled here: release_when would busy-spin on a parked
+            // host gate instead of returning. Later prune calls (the next
+            // release_when, changing_memory's bounded wait loop) re-poll them.
             let more = {
                 let mut state = self.lock_state();
                 state.poller_active = false;
                 self.changed.notify_all();
-                state.fault.is_none() && !state.deferred_flights.is_empty()
+                state.fault.is_none()
+                    && (arrivals_during_poll
+                        || state.deferred_flights.len() > pending_retained)
             };
             if !more {
                 return;
