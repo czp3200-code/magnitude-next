@@ -91,6 +91,11 @@ struct MemoryGateState {
     changing_memory_waiting: u32,
     /// True while a thread holds `Context::changing_memory()`.
     changing_memory_active: bool,
+    /// True while one thread owns deferred-flight polling. Poll callbacks
+    /// and retired-owner drops run outside `state` but under this claim, so
+    /// no flight is polled twice and callbacks may re-enter gate observation
+    /// paths without deadlocking on the gate mutex.
+    poller_active: bool,
 }
 
 fn remove_unreleased_owner(owners: &mut Vec<std::thread::ThreadId>, owner: std::thread::ThreadId) {
@@ -114,48 +119,156 @@ struct MemoryGate {
 }
 
 impl MemoryGate {
-    /// Pop any completed `deferred_flights`, updating `active_host_gated` and
-    /// returning the completed closures so callers drop them OUTSIDE
-    /// `self.state` (avoiding re-entering `MemoryGate` from `PooledEvent::drop`).
-    fn prune_deferred_locked(&self, state: &mut MemoryGateState) -> Vec<DeferredFlight> {
-        if state.deferred_flights.is_empty() {
-            return Vec::new();
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, MemoryGateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record_fault_locked(&self, state: &mut MemoryGateState, fault: MemoryGateFault) {
+        if state.fault.is_none() {
+            state.fault = Some(fault);
         }
-        let mut done = Vec::new();
-        let mut remaining = VecDeque::with_capacity(state.deferred_flights.len());
-        let mut faulted = false;
-        while let Some(mut flight) = state.deferred_flights.pop_front() {
-            match (flight.poll)() {
-                EventQueryOutcome::Complete | EventQueryOutcome::DeviceLost(_) => {
-                    done.push(flight);
+        self.faulted.store(true, AtomicOrdering::Release);
+    }
+
+    /// Poll every deferred flight exactly once per claim, outside the gate
+    /// mutex, then reconcile outcomes under the mutex.
+    ///
+    /// Single-poller ownership is the core invariant: concurrent callers
+    /// return immediately while another thread polls, and the owning poller
+    /// loops to claim flights inserted during its previous batch. Pending
+    /// flights retain their relative order ahead of newer arrivals. Unknown
+    /// outcomes (including a panicking poll callback) quarantine the owner,
+    /// record the first persistent fault, and keep active accounting nonzero.
+    /// Retired owners are dropped outside the mutex while the poller claim
+    /// is still held, preventing nested polling from their destructors.
+    fn prune_deferred(&self) {
+        loop {
+            let mut flights = {
+                let mut state = self.lock_state();
+                if state.poller_active || state.deferred_flights.is_empty() {
+                    return;
                 }
-                EventQueryOutcome::Pending => remaining.push_back(flight),
-                EventQueryOutcome::UnknownError(error) => {
-                    if state.fault.is_none() {
-                        state.fault = Some(MemoryGateFault {
-                            flight_id: flight.id,
-                            error,
-                        });
+                if state.fault.is_some() {
+                    // A faulted gate never polls again; retain every owner.
+                    let deferred: Vec<_> = state.deferred_flights.drain(..).collect();
+                    state.quarantined_flights.extend(deferred);
+                    self.changed.notify_all();
+                    return;
+                }
+                state.poller_active = true;
+                std::mem::take(&mut state.deferred_flights)
+            };
+
+            let mut outcomes = Vec::with_capacity(flights.len());
+            while let Some(mut flight) = flights.pop_front() {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (flight.poll)()
+                }))
+                .unwrap_or_else(|_| {
+                    EventQueryOutcome::UnknownError(DriverError {
+                        operation: "event query",
+                        code: 0,
+                        description:
+                            "deferred flight poll panicked; completion is unknown".into(),
+                    })
+                });
+                outcomes.push((flight, outcome));
+            }
+
+            let retired = {
+                let mut state = self.lock_state();
+                let mut retired = Vec::new();
+                let mut pending = VecDeque::new();
+                let mut faulted = false;
+                for (flight, outcome) in outcomes {
+                    match outcome {
+                        EventQueryOutcome::Complete | EventQueryOutcome::DeviceLost(_) => {
+                            retired.push(flight);
+                        }
+                        EventQueryOutcome::Pending => pending.push_back(flight),
+                        EventQueryOutcome::UnknownError(error) => {
+                            self.record_fault_locked(
+                                &mut state,
+                                MemoryGateFault {
+                                    flight_id: flight.id,
+                                    error,
+                                },
+                            );
+                            state.quarantined_flights.push(flight);
+                            faulted = true;
+                        }
                     }
-                    state.quarantined_flights.push(flight);
-                    self.faulted.store(true, AtomicOrdering::Release);
-                    faulted = true;
+                }
+                if state.fault.is_some() {
+                    // Pending work can no longer be trusted or polled again
+                    // once the gate has faulted during this batch.
+                    state.quarantined_flights.extend(pending);
+                } else {
+                    // Older pending flights stay ahead of arrivals inserted
+                    // while this batch was polling outside the mutex.
+                    pending.append(&mut state.deferred_flights);
+                    state.deferred_flights = pending;
+                }
+                if !retired.is_empty() {
+                    state.active_host_gated = state
+                        .active_host_gated
+                        .checked_sub(retired.len() as u32)
+                        .expect("deferred flight retirement cannot exceed active flights");
+                    self.active_host_gated
+                        .store(state.active_host_gated, AtomicOrdering::Release);
+                }
+                if faulted
+                    || (state.active_host_gated == 0 && state.changing_memory_waiting > 0)
+                {
+                    self.changed.notify_all();
+                }
+                retired
+            };
+
+            // Drop retired owners outside the mutex but under the poller
+            // claim. A panicking destructor faults the gate and quarantines
+            // every not-yet-dropped retired owner instead of wedging the
+            // claim or continuing unsafe teardown.
+            let mut retired = retired.into_iter();
+            while let Some(flight) = retired.next() {
+                let flight_id = flight.id;
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(flight)))
+                    .is_err()
+                {
+                    let mut state = self.lock_state();
+                    self.record_fault_locked(
+                        &mut state,
+                        MemoryGateFault {
+                            flight_id,
+                            error: DriverError {
+                                operation: "deferred flight retirement",
+                                code: 0,
+                                description:
+                                    "deferred flight owner drop panicked; device state is unknown"
+                                        .into(),
+                            },
+                        },
+                    );
+                    state.quarantined_flights.extend(retired);
+                    let deferred: Vec<_> = state.deferred_flights.drain(..).collect();
+                    state.quarantined_flights.extend(deferred);
+                    self.changed.notify_all();
+                    break;
                 }
             }
+
+            let more = {
+                let mut state = self.lock_state();
+                state.poller_active = false;
+                self.changed.notify_all();
+                state.fault.is_none() && !state.deferred_flights.is_empty()
+            };
+            if !more {
+                return;
+            }
         }
-        state.deferred_flights = remaining;
-        if !done.is_empty() {
-            state.active_host_gated = state
-                .active_host_gated
-                .checked_sub(done.len() as u32)
-                .expect("deferred flight retirement cannot exceed active flights");
-            self.active_host_gated
-                .store(state.active_host_gated, AtomicOrdering::Release);
-        }
-        if faulted || (state.active_host_gated == 0 && state.changing_memory_waiting > 0) {
-            self.changed.notify_all();
-        }
-        done
     }
 }
 
@@ -198,7 +311,7 @@ impl HostGatedFlightGuard {
     ) {
         self.released = true;
         let gate = &self.stack.memory_gate;
-        let retired = {
+        {
             let mut state = gate
                 .state
                 .lock()
@@ -215,16 +328,14 @@ impl HostGatedFlightGuard {
             } else {
                 state.deferred_flights.push_back(flight);
             }
-            let retired = gate.prune_deferred_locked(&mut state);
             // Wake any `changing_memory()` waiter that entered indefinite
             // `wait()` while `deferred_flights` was empty so it transitions to
             // the bounded `wait_timeout` pruning loop for this deferred flight.
             if state.changing_memory_waiting > 0 {
                 gate.changed.notify_all();
             }
-            retired
         };
-        drop(retired);
+        gate.prune_deferred();
     }
 }
 
@@ -944,12 +1055,7 @@ impl Context {
         if gate.active_host_gated.load(AtomicOrdering::Acquire) == 0 {
             return false;
         }
-        let retired = if let Ok(mut state) = gate.state.try_lock() {
-            gate.prune_deferred_locked(&mut state)
-        } else {
-            Vec::new()
-        };
-        drop(retired);
+        gate.prune_deferred();
         gate.faulted.load(AtomicOrdering::Acquire)
             || gate.active_host_gated.load(AtomicOrdering::Acquire) > 0
     }
@@ -1254,47 +1360,40 @@ impl StackGrowth {
 
     fn changing_memory(&self) -> Result<ChangingMemoryGuard<'_>, MemoryGateFault> {
         let gate = &self.memory_gate;
-        let mut state = gate
-            .state
-            .lock()
-            .expect("a device's driver memory gate lock is never poisoned");
-        state.changing_memory_waiting += 1;
+        {
+            let mut state = gate.lock_state();
+            state.changing_memory_waiting += 1;
+        }
         loop {
-            let retired = gate.prune_deferred_locked(&mut state);
-            if !retired.is_empty() {
-                drop(state);
-                drop(retired);
-                state = gate
-                    .state
-                    .lock()
-                    .expect("a device's driver memory gate lock is never poisoned");
-                continue;
-            }
+            gate.prune_deferred();
+            let mut state = gate.lock_state();
             if let Some(fault) = state.fault.clone() {
                 state.changing_memory_waiting -= 1;
                 gate.changed.notify_all();
                 return Err(fault);
             }
             if !state.changing_memory_active && state.active_host_gated == 0 {
-                break;
+                state.changing_memory_waiting -= 1;
+                state.changing_memory_active = true;
+                drop(state);
+                return Ok(ChangingMemoryGuard { gate });
             }
-            if state.active_host_gated > 0 && !state.deferred_flights.is_empty() {
+            if state.active_host_gated > 0
+                && (!state.deferred_flights.is_empty() || state.poller_active)
+            {
                 let (guard, _) = gate
                     .changed
                     .wait_timeout(state, Duration::from_micros(200))
-                    .expect("a device's driver memory gate lock is never poisoned");
-                state = guard;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(guard);
             } else {
-                state = gate
+                let guard = gate
                     .changed
                     .wait(state)
-                    .expect("a device's driver memory gate lock is never poisoned");
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(guard);
             }
         }
-        state.changing_memory_waiting -= 1;
-        state.changing_memory_active = true;
-        drop(state);
-        Ok(ChangingMemoryGuard { gate })
     }
 
     fn begin_host_gated_flight(
@@ -1302,54 +1401,40 @@ impl StackGrowth {
     ) -> Result<HostGatedFlightGuard, MemoryGateFault> {
         let gate = &self.memory_gate;
         let me = std::thread::current().id();
-        let retired = {
-            let mut state = gate
-                .state
-                .lock()
-                .expect("a device's driver memory gate lock is never poisoned");
-            loop {
-                let pruned = gate.prune_deferred_locked(&mut state);
-                if !pruned.is_empty() {
-                    drop(state);
-                    drop(pruned);
-                    state = gate
-                        .state
-                        .lock()
-                        .expect("a device's driver memory gate lock is never poisoned");
-                    continue;
-                }
-                if let Some(fault) = state.fault.clone() {
-                    gate.changed.notify_all();
-                    return Err(fault);
-                }
-                if !state.changing_memory_active
-                    && (state.changing_memory_waiting == 0
-                        || state.unreleased_owners.contains(&me))
-                {
-                    break;
-                }
-                state = gate
-                    .changed
-                    .wait(state)
-                    .expect("a device's driver memory gate lock is never poisoned");
+        loop {
+            gate.prune_deferred();
+            let mut state = gate.lock_state();
+            if let Some(fault) = state.fault.clone() {
+                gate.changed.notify_all();
+                return Err(fault);
             }
-            let id = state.next_flight_id;
-            state.next_flight_id = state
-                .next_flight_id
-                .checked_add(1)
-                .expect("host-gated flight identity cannot overflow");
-            state.active_host_gated += 1;
-            state.unreleased_owners.push(me);
-            gate.active_host_gated
-                .store(state.active_host_gated, AtomicOrdering::Release);
-            id
-        };
-        Ok(HostGatedFlightGuard {
-            stack: Arc::clone(self),
-            id: retired,
-            owner: me,
-            released: false,
-        })
+            if !state.changing_memory_active
+                && (state.changing_memory_waiting == 0
+                    || state.unreleased_owners.contains(&me))
+            {
+                let id = state.next_flight_id;
+                state.next_flight_id = state
+                    .next_flight_id
+                    .checked_add(1)
+                    .expect("host-gated flight identity cannot overflow");
+                state.active_host_gated += 1;
+                state.unreleased_owners.push(me);
+                gate.active_host_gated
+                    .store(state.active_host_gated, AtomicOrdering::Release);
+                drop(state);
+                return Ok(HostGatedFlightGuard {
+                    stack: Arc::clone(self),
+                    id,
+                    owner: me,
+                    released: false,
+                });
+            }
+            let guard = gate
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(guard);
+        }
     }
 }
 
@@ -4666,6 +4751,123 @@ mod tests {
             1,
             "fault isolation must keep the quarantined flight accounted active"
         );
+    }
+
+    #[test]
+    fn memory_gate_poll_runs_outside_mutex_and_reentry_does_not_deadlock() {
+        let stack = Arc::new(StackGrowth::default());
+        let guard = StackGrowth::begin_host_gated_flight(&stack).unwrap();
+        let weak = Arc::downgrade(&stack);
+        guard.release_when(move || {
+            let stack = weak.upgrade().expect("gate outlives its poll callback");
+            assert!(
+                stack.memory_gate.state.try_lock().is_ok(),
+                "poll callback must not run under the MemoryGate mutex"
+            );
+            // Re-entering the prune path is a no-op for the non-owner: the
+            // single-poller claim is already held by this call stack.
+            stack.memory_gate.prune_deferred();
+            EventQueryOutcome::Complete
+        });
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            0
+        );
+        assert!(!stack.memory_gate.lock_state().poller_active);
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test starts threads of its own"
+    )]
+    fn memory_gate_concurrent_waiters_poll_a_flight_only_once() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+
+        let stack = Arc::new(StackGrowth::default());
+        let guard = StackGrowth::begin_host_gated_flight(&stack).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let poll_count = Arc::clone(&polls);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let releaser_stack = Arc::clone(&stack);
+        let releaser = std::thread::spawn(move || {
+            let guard = StackGrowth::begin_host_gated_flight(&releaser_stack).unwrap();
+            guard.release_when(move || {
+                if poll_count.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                EventQueryOutcome::Complete
+            });
+        });
+        // The releaser thread owns the deferred flight and is the poller;
+        // the first guard is unrelated active work dropped once polling is
+        // deterministically inside the callback.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("single poller must enter the poll callback");
+        drop(guard);
+
+        let waiter_stack = Arc::clone(&stack);
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let result = waiter_stack.changing_memory().map(|_| ());
+            let _ = waiter_tx.send(result);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            polls.load(AtomicOrdering::SeqCst),
+            1,
+            "concurrent waiters must not poll the same flight again"
+        );
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            waiter_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("waiter must enter after the single poll completes"),
+            Ok(())
+        );
+        waiter.join().unwrap();
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn memory_gate_flight_inserted_during_polling_is_not_lost() {
+        let stack = Arc::new(StackGrowth::default());
+        let first = StackGrowth::begin_host_gated_flight(&stack).unwrap();
+        let second = StackGrowth::begin_host_gated_flight(&stack).unwrap();
+        let mut second = Some(second);
+        first.release_when(move || {
+            if let Some(guard) = second.take() {
+                guard.release_when(|| EventQueryOutcome::Complete);
+            }
+            EventQueryOutcome::Complete
+        });
+        assert_eq!(
+            stack.memory_gate.active_host_gated.load(AtomicOrdering::Acquire),
+            0,
+            "a flight inserted during polling must be claimed by the poller loop"
+        );
+    }
+
+    #[test]
+    fn memory_gate_panicking_poll_faults_and_releases_poller_claim() {
+        let stack = Arc::new(StackGrowth::default());
+        let guard = StackGrowth::begin_host_gated_flight(&stack).unwrap();
+        let flight_id = guard.id;
+        guard.release_when(|| panic!("synthetic poll panic"));
+        let state = stack.memory_gate.lock_state();
+        assert!(!state.poller_active, "poll panic must not wedge the claim");
+        assert_eq!(state.quarantined_flights.len(), 1);
+        assert_eq!(
+            state.fault.as_ref().map(|fault| fault.flight_id),
+            Some(flight_id)
+        );
+        drop(state);
+        assert!(stack.changing_memory().is_err());
     }
 
     #[test]
