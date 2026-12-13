@@ -451,18 +451,29 @@ impl QuarantineExec for Arc<GraphExecOwner> {
 /// permits fault and isolate their MemoryGate; test sentinels only retain
 /// themselves so drop accounting can prove no ordinary drop occurred.
 trait QuarantineUncertainFlight {
-    fn quarantine_uncertain(self, phase: WholeStepIssuancePhase);
-}
+    /// Quarantine with the original driver error preserved as the fault
+    /// cause (a replay launch failure, where the error is in hand).
+    fn quarantine_uncertain_error(self, error: DriverError);
 
-impl QuarantineUncertainFlight for HostGatedFlightGuard {
-    fn quarantine_uncertain(self, phase: WholeStepIssuancePhase) {
-        self.quarantine_uncertain(DriverError {
+    /// Quarantine an unwind whose phase is known but which carries no
+    /// driver error (the whole-step issuance guard).
+    fn quarantine_uncertain(self, phase: WholeStepIssuancePhase)
+    where
+        Self: Sized,
+    {
+        self.quarantine_uncertain_error(DriverError {
             operation: "whole-step graph launch",
             code: 0,
             description: format!(
                 "submission outcome is unknown in phase {phase:?}; host-gated flight quarantined"
             ),
         });
+    }
+}
+
+impl QuarantineUncertainFlight for HostGatedFlightGuard {
+    fn quarantine_uncertain_error(self, error: DriverError) {
+        self.quarantine_uncertain(error);
     }
 }
 
@@ -535,6 +546,67 @@ type BackendIssuedGuard<'a> = BackendIssuedResources<
     Event,
     PooledEvent,
 >;
+
+/// The disposition of a failed [`DirectBatch::replay`] graph launch: the
+/// error to report, the host-gated permit the batch still holds afterwards
+/// (if any), and whether the batch must now be marked as having issued
+/// host-gated work (so its caller ends it without synchronizing).
+struct FailedReplayLaunch<H> {
+    error: DriverError,
+    retained_guard: Option<H>,
+    mark_host_gated: bool,
+}
+
+/// Dispose of a failed replay launch. `exec` is a second owner of the
+/// graph executable, `guard` the batch's host-gated permit (acquired for
+/// this replay when `acquired_guard`, otherwise held for earlier work in
+/// the batch), and `is_host_gated` whether the replayed graph waits on a
+/// host signal.
+///
+/// This generic function is deliberately the production disposition, not a
+/// test-only mirror: [`DirectBatch::replay`] and the CPU-only tests both
+/// run this exact ownership transition.
+fn dispose_failed_replay_launch<E: QuarantineExec, H: QuarantineUncertainFlight>(
+    error: driver::GraphLaunchError,
+    exec: E,
+    guard: Option<H>,
+    acquired_guard: bool,
+    is_host_gated: bool,
+) -> FailedReplayLaunch<H> {
+    match error {
+        // Proven not to have reached the driver: nothing was issued, so an
+        // acquired permit drops ordinarily and a pre-held permit still
+        // covers the batch's earlier work. Nothing is quarantined.
+        driver::GraphLaunchError::NotSubmitted(error) => {
+            drop(exec);
+            FailedReplayLaunch {
+                error,
+                retained_guard: if acquired_guard { None } else { guard },
+                mark_host_gated: false,
+            }
+        }
+        // The driver call returned an error, which may surface an earlier
+        // asynchronous failure and does not prove this graph was not
+        // issued: it may be in flight, parked on a host signal. Apply the
+        // whole-step P3 quarantine semantics — the exec is retained
+        // forever rather than destroyed, and the permit (whether acquired
+        // for this replay or held for the batch) faults and isolates the
+        // MemoryGate with the original error, waking its waiters and
+        // failing later entrants fast, instead of releasing the host-gated
+        // accounting while the graph may still be parked.
+        driver::GraphLaunchError::OutcomeUnknown(error) => {
+            exec.quarantine();
+            if let Some(guard) = guard {
+                guard.quarantine_uncertain_error(error.clone());
+            }
+            FailedReplayLaunch {
+                error,
+                retained_guard: None,
+                mark_host_gated: is_host_gated,
+            }
+        }
+    }
+}
 
 /// A non-empty launch checked against its function and in driver form.
 #[derive(Clone, PartialEq, Eq)]
@@ -2818,11 +2890,24 @@ impl DirectBatch {
                     .map_err(submission)?,
             );
         }
-        if let Err(err) = graph.exec.raw().launch(&self.stream) {
-            if acquired_host_gated {
-                self.host_gated = None;
+        // Launch with the outcome distinguished: a failure proven to
+        // precede the driver call releases an acquired permit ordinarily,
+        // while an ambiguous driver-call error quarantines the exec and
+        // the permit (see `dispose_failed_replay_launch`), exactly as the
+        // whole-step path treats `OutcomeUnknown`.
+        if let Err(err) = graph.exec.raw().launch_with_outcome(&self.stream) {
+            let failed = dispose_failed_replay_launch(
+                err,
+                Arc::clone(&graph.exec),
+                self.host_gated.take(),
+                acquired_host_gated,
+                is_host_gated,
+            );
+            self.host_gated = failed.retained_guard;
+            if failed.mark_host_gated {
+                self.has_host_gated_work = true;
             }
-            return Err(submission(err));
+            return Err(submission(failed.error));
         }
         if is_host_gated {
             self.has_host_gated_work = true;
@@ -4701,7 +4786,7 @@ mod whole_step_issuance_tests {
     }
 
     impl QuarantineUncertainFlight for P2Sentinel {
-        fn quarantine_uncertain(self, _phase: WholeStepIssuancePhase) {
+        fn quarantine_uncertain_error(self, _error: DriverError) {
             std::mem::forget(self);
         }
     }
@@ -5455,5 +5540,253 @@ mod reactor_bounded_join_tests {
             .expect("panicking worker must still be joined")
             .expect("recoverable panic must not escape the worker thread");
         assert!(outcome.is_err(), "the worker's panic result must be preserved");
+    }
+}
+
+#[cfg(test)]
+mod replay_launch_tests {
+    use super::*;
+
+    use std::sync::atomic::{AtomicI32, AtomicUsize};
+
+    /// Drop/quarantine accounting for one replay resource. Quarantining as
+    /// an exec drops the sentinel (as `quarantine_execs` retains the real
+    /// owner instead); quarantining as a flight forgets it, as the real
+    /// permit is forgotten, so an ordinary drop is distinguishable.
+    struct ReplaySentinel {
+        drops: Arc<AtomicUsize>,
+        quarantines: Arc<AtomicUsize>,
+        quarantine_error_code: Arc<AtomicI32>,
+    }
+
+    impl ReplaySentinel {
+        fn new() -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicI32>) {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let quarantines = Arc::new(AtomicUsize::new(0));
+            let quarantine_error_code = Arc::new(AtomicI32::new(0));
+            (
+                Self {
+                    drops: Arc::clone(&drops),
+                    quarantines: Arc::clone(&quarantines),
+                    quarantine_error_code: Arc::clone(&quarantine_error_code),
+                },
+                drops,
+                quarantines,
+                quarantine_error_code,
+            )
+        }
+    }
+
+    impl Drop for ReplaySentinel {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl QuarantineExec for ReplaySentinel {
+        fn quarantine(self) {
+            self.quarantines.fetch_add(1, Ordering::SeqCst);
+            drop(self);
+        }
+    }
+
+    impl QuarantineUncertainFlight for ReplaySentinel {
+        fn quarantine_uncertain_error(self, error: DriverError) {
+            self.quarantines.fetch_add(1, Ordering::SeqCst);
+            self.quarantine_error_code.store(error.code, Ordering::SeqCst);
+            std::mem::forget(self);
+        }
+    }
+
+    fn launch_error(code: i32) -> DriverError {
+        DriverError {
+            operation: "kernel graph launch",
+            code,
+            description: "injected replay launch failure".into(),
+        }
+    }
+
+    #[test]
+    fn replay_outcome_unknown_quarantines_acquired_guard_and_exec() {
+        let (exec, _exec_drops, exec_quarantines, _) = ReplaySentinel::new();
+        let (guard, guard_drops, guard_quarantines, guard_error_code) = ReplaySentinel::new();
+        let failed = dispose_failed_replay_launch(
+            driver::GraphLaunchError::OutcomeUnknown(launch_error(719)),
+            exec,
+            Some(guard),
+            true,
+            true,
+        );
+        assert_eq!(failed.error.code, 719, "the original launch error is reported");
+        assert!(failed.retained_guard.is_none(), "a quarantined permit is not retained");
+        assert!(
+            failed.mark_host_gated,
+            "the batch must be marked host-gated so its caller never synchronizes behind the possibly parked graph"
+        );
+        assert_eq!(exec_quarantines.load(Ordering::SeqCst), 1, "the exec is quarantined, not dropped for destroy");
+        assert_eq!(guard_quarantines.load(Ordering::SeqCst), 1, "the permit is quarantined, not ordinarily dropped");
+        assert_eq!(guard_drops.load(Ordering::SeqCst), 0, "quarantine must not run the ordinary permit drop");
+        assert_eq!(
+            guard_error_code.load(Ordering::SeqCst),
+            719,
+            "the original launch error is preserved as the quarantine fault cause"
+        );
+    }
+
+    #[test]
+    fn replay_outcome_unknown_quarantines_preheld_guard_and_exec() {
+        let (exec, _exec_drops, exec_quarantines, _) = ReplaySentinel::new();
+        let (guard, guard_drops, guard_quarantines, _) = ReplaySentinel::new();
+        let failed = dispose_failed_replay_launch(
+            driver::GraphLaunchError::OutcomeUnknown(launch_error(700)),
+            exec,
+            Some(guard),
+            false,
+            true,
+        );
+        assert!(failed.retained_guard.is_none(), "a quarantined permit is not retained");
+        assert!(failed.mark_host_gated);
+        assert_eq!(exec_quarantines.load(Ordering::SeqCst), 1);
+        assert_eq!(guard_quarantines.load(Ordering::SeqCst), 1);
+        assert_eq!(guard_drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn replay_outcome_unknown_without_guard_quarantines_exec_only() {
+        let (exec, _exec_drops, exec_quarantines, _) = ReplaySentinel::new();
+        let failed = dispose_failed_replay_launch(
+            driver::GraphLaunchError::OutcomeUnknown(launch_error(702)),
+            exec,
+            None::<ReplaySentinel>,
+            false,
+            false,
+        );
+        assert!(failed.retained_guard.is_none());
+        assert!(
+            !failed.mark_host_gated,
+            "a non-host-gated graph does not mark the batch host-gated"
+        );
+        assert_eq!(exec_quarantines.load(Ordering::SeqCst), 1, "the exec is quarantined even without a permit");
+    }
+
+    #[test]
+    fn replay_not_submitted_drops_acquired_guard_ordinarily() {
+        let (exec, exec_drops, exec_quarantines, _) = ReplaySentinel::new();
+        let (guard, guard_drops, guard_quarantines, _) = ReplaySentinel::new();
+        let failed = dispose_failed_replay_launch(
+            driver::GraphLaunchError::NotSubmitted(launch_error(201)),
+            exec,
+            Some(guard),
+            true,
+            true,
+        );
+        assert_eq!(failed.error.code, 201);
+        assert!(failed.retained_guard.is_none());
+        assert!(
+            !failed.mark_host_gated,
+            "a launch proven not submitted issued no host-gated work"
+        );
+        assert_eq!(exec_quarantines.load(Ordering::SeqCst), 0, "nothing was issued, so nothing is quarantined");
+        assert_eq!(exec_drops.load(Ordering::SeqCst), 1, "the spare exec owner drops ordinarily");
+        assert_eq!(guard_quarantines.load(Ordering::SeqCst), 0);
+        assert_eq!(guard_drops.load(Ordering::SeqCst), 1, "the acquired permit drops ordinarily");
+    }
+
+    #[test]
+    fn replay_not_submitted_retains_preheld_guard() {
+        let (exec, _exec_drops, exec_quarantines, _) = ReplaySentinel::new();
+        let (guard, guard_drops, guard_quarantines, _) = ReplaySentinel::new();
+        let failed = dispose_failed_replay_launch(
+            driver::GraphLaunchError::NotSubmitted(launch_error(201)),
+            exec,
+            Some(guard),
+            false,
+            true,
+        );
+        assert!(
+            !failed.mark_host_gated,
+            "this launch issued nothing; earlier batch work already marked the batch"
+        );
+        assert_eq!(exec_quarantines.load(Ordering::SeqCst), 0);
+        assert_eq!(guard_quarantines.load(Ordering::SeqCst), 0);
+        assert_eq!(guard_drops.load(Ordering::SeqCst), 0, "the pre-held permit still covers earlier batch work");
+        let retained = failed.retained_guard.expect("the pre-held permit is retained");
+        drop(retained);
+        assert_eq!(guard_drops.load(Ordering::SeqCst), 1);
+    }
+
+    /// The production MemoryGate, not a sentinel: an outcome-unknown replay
+    /// launch must fault the gate with the original error, wake a parked
+    /// `changing_memory` waiter with that fault, keep the flight accounting
+    /// nonzero, and fail later entrants fast with the same fault.
+    #[test]
+    fn replay_outcome_unknown_faults_gate_wakes_waiter_and_fails_fast() {
+        let stack = Arc::new(driver::StackGrowth::default());
+        let guard = driver::StackGrowth::begin_host_gated_flight_for_test(&stack)
+            .expect("test gate starts unfaulted");
+        assert_eq!(stack.active_host_gated_for_test(), 1);
+
+        let waiter_stack = Arc::clone(&stack);
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
+        let waiter = seismic_threads::spawn("replay-memory-gate-waiter", move || {
+            seismic_threads::recoverable(|| {
+                let outcome = waiter_stack
+                    .changing_memory_for_test()
+                    .map(|_changing| None)
+                    .unwrap_or_else(|fault| Some(fault.into_driver_error().code));
+                outcome_tx.send(outcome).expect("test coordinator remains alive");
+            })
+        })
+        .expect("waiter thread must start");
+        // Deterministic barrier: the waiter has actually entered the gate
+        // before the launch failure is disposed of. The deadline only
+        // bounds failure; it does not order the test.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while stack.changing_memory_waiters_for_test() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "changing_memory waiter never entered the production MemoryGate"
+            );
+            std::thread::yield_now();
+        }
+
+        let (exec, _exec_drops, exec_quarantines, _) = ReplaySentinel::new();
+        let failed = dispose_failed_replay_launch(
+            driver::GraphLaunchError::OutcomeUnknown(launch_error(719)),
+            exec,
+            Some(guard),
+            true,
+            true,
+        );
+        assert!(failed.mark_host_gated);
+        assert!(failed.retained_guard.is_none());
+        assert_eq!(exec_quarantines.load(Ordering::SeqCst), 1);
+
+        let waiter_outcome = outcome_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("the waiter must wake, not stay parked");
+        waiter
+            .join()
+            .expect("waiter thread must be caught, not escape")
+            .unwrap_or_else(|panic| panic.resume());
+        assert_eq!(
+            waiter_outcome,
+            Some(719),
+            "the waiter wakes with the original launch error as the gate fault, not with changing-memory access"
+        );
+        assert_eq!(
+            stack.active_host_gated_for_test(),
+            1,
+            "quarantined flight accounting deliberately remains nonzero"
+        );
+        let fault = match driver::StackGrowth::begin_host_gated_flight_for_test(&stack) {
+            Ok(_guard) => panic!("a faulted gate fails new flights fast"),
+            Err(fault) => fault,
+        };
+        assert_eq!(fault.into_driver_error().code, 719, "fail-fast preserves the original fault");
+        assert!(
+            stack.changing_memory_for_test().is_err(),
+            "a faulted gate fails changing-memory fast"
+        );
     }
 }

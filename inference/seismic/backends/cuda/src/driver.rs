@@ -3467,14 +3467,6 @@ impl GraphExec {
             .check(status, "kernel graph launch")
             .map_err(GraphLaunchError::OutcomeUnknown)
     }
-
-    pub fn launch(&self, stream: &Stream) -> Result<(), DriverError> {
-        let _current = self.context.enter()?;
-        let Some(status) = (unsafe { self.context.enqueue().graph_launch(self.raw, stream.raw()) }) else {
-            return graph_symbol::<()>(None);
-        };
-        self.context.driver.check(status, "kernel graph launch")
-    }
 }
 
 impl Drop for GraphExec {

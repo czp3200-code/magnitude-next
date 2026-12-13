@@ -421,6 +421,21 @@ fn terms(single: f64, chained: f64) -> Result<(u64, u64), ExecutionError> {
 mod tests {
     use super::*;
 
+    /// Launch a probe graph, aborting the probe on any failure. The probes
+    /// below are ignored measurement tests: they hold no host-gated permit
+    /// and synchronize the stream behind their launches, so unlike the
+    /// production replay/whole-step paths they have no quarantine
+    /// disposition to apply — a failed launch ends the measurement.
+    fn launch_probe(exec: &driver::GraphExec, stream: &driver::Stream) {
+        match exec.launch_with_outcome(stream) {
+            Ok(()) => {}
+            Err(
+                driver::GraphLaunchError::NotSubmitted(error)
+                | driver::GraphLaunchError::OutcomeUnknown(error),
+            ) => panic!("probe graph launch failed: {error}"),
+        }
+    }
+
     /// The terms of a graph and a node are what the slopes imply, and slopes
     /// that imply a negative term are refused.
     #[test]
@@ -580,7 +595,7 @@ mod tests {
         for (what, graph) in [("512 small", chain(&small, 512)), ("4096 small", chain(&small, 4096))] {
             let exec = graph.instantiate().unwrap();
             let before = free();
-            exec.launch(stream).unwrap();
+            launch_probe(&exec, stream);
             stream.synchronize().unwrap();
             eprintln!("probe first launch of {what}: {} bytes", before - free());
             kept.push(exec);
@@ -658,7 +673,7 @@ mod tests {
         let mut graph = driver::Graph::new(context).unwrap();
         graph.push_kernel(&params(fill, 1, 32, &mut parameters), Edge::Complete, &[]).unwrap();
         let exec = graph.instantiate().unwrap();
-        exec.launch(stream).unwrap();
+        launch_probe(&exec, stream);
         stream.synchronize().unwrap();
         assert_eq!(read()[..33], [[7; 32].as_slice(), &[0]].concat(), "the recorded node");
 
@@ -667,7 +682,7 @@ mod tests {
         let changed = exec.set_kernel(graph.node(0), &params(twice, 4, 64, &mut parameters));
         eprintln!("probe set another function, grid 4, block 64: {changed:?}");
         if changed.is_ok() {
-            exec.launch(stream).unwrap();
+            launch_probe(&exec, stream);
             stream.synchronize().unwrap();
             let read = read();
             eprintln!("probe after: first {:?}, at 255 {}, at 256 {}", &read[..2], read[255], read[256]);
@@ -677,18 +692,18 @@ mod tests {
         out.write_at(0, &[0u8; ELEMENTS * 4]);
         value.set(3);
         let dims = exec.set_kernel(graph.node(0), &params(fill, 8, 128, &mut parameters));
-        exec.launch(stream).unwrap();
+        launch_probe(&exec, stream);
         stream.synchronize().unwrap();
         eprintln!("probe set grid 8, block 128 on the same function: {dims:?}, all 1024 written: {}", read().iter().all(|&word| word == 3));
 
         // 2. Disabled: the node does nothing.
         out.write_at(0, &[0u8; ELEMENTS * 4]);
         exec.set_enabled(graph.node(0), false).unwrap();
-        exec.launch(stream).unwrap();
+        launch_probe(&exec, stream);
         stream.synchronize().unwrap();
         assert!(read().iter().all(|&word| word == 0), "a disabled node writes nothing");
         exec.set_enabled(graph.node(0), true).unwrap();
-        exec.launch(stream).unwrap();
+        launch_probe(&exec, stream);
         stream.synchronize().unwrap();
         assert!(read().iter().all(|&word| word == 3), "enabled again, it runs");
 
@@ -710,7 +725,7 @@ mod tests {
         spinning.push_kernel(&spin_node, Edge::Complete, &[]).unwrap();
         let spinning = spinning.instantiate().unwrap();
         let start = std::time::Instant::now();
-        spinning.launch(stream).unwrap();
+        launch_probe(&spinning, stream);
         let queued = start.elapsed();
         value.set(9);
         let update = std::time::Instant::now();
@@ -720,7 +735,7 @@ mod tests {
         exec.set_enabled(graph.node(0), false).unwrap();
         exec.set_enabled(graph.node(0), true).unwrap();
         let toggled = toggle.elapsed();
-        exec.launch(stream).unwrap();
+        launch_probe(&exec, stream);
         let before_sync = start.elapsed();
         stream.synchronize().unwrap();
         let spun = start.elapsed();
@@ -742,11 +757,11 @@ mod tests {
             chain
         };
         let timed = |exec: &driver::GraphExec| {
-            exec.launch(stream).unwrap();
+            launch_probe(&exec, stream);
             stream.synchronize().unwrap();
             let start = std::time::Instant::now();
             for _ in 0..200 {
-                exec.launch(stream).unwrap();
+                launch_probe(&exec, stream);
             }
             stream.synchronize().unwrap();
             start.elapsed() / 200
@@ -843,7 +858,7 @@ mod tests {
             stream.synchronize().unwrap();
             (host, start.elapsed() / LAUNCHES as u32)
         };
-        let unchanged = timed(&mut |_| exec.launch(stream).unwrap());
+        let unchanged = timed(&mut |_| launch_probe(&exec, stream));
         let mut set = std::time::Duration::ZERO;
         let updated = timed(&mut |launch| {
             let start = std::time::Instant::now();
@@ -851,9 +866,9 @@ mod tests {
                 exec.set_kernel(graph.node(node), &node_params(launch % 2, &mut parameters)).unwrap();
             }
             set += start.elapsed();
-            exec.launch(stream).unwrap();
+            launch_probe(&exec, stream);
         });
-        let instances = timed(&mut |launch| [&exec, &other][launch % 2].launch(stream).unwrap());
+        let instances = timed(&mut |launch| launch_probe([&exec, &other][launch % 2], stream));
         eprintln!(
             "probe {NODES} nodes of {POINTERS} pointers and {WORDS} bytes: launch unchanged {:?} host, {:?} with the device; \
              every node updated then launched {:?} host ({:?} of it setting, {:?} a node), {:?} with the device; \
