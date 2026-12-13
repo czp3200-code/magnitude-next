@@ -551,19 +551,42 @@ struct WholeStepHostGuard {
 
 impl Drop for WholeStepHostGuard {
     fn drop(&mut self) {
-        let mut state = self
-            .tracker
-            .state
-            .lock()
-            .expect("whole-step hazard lock poisoned");
+        // F3: Drop must never panic, least of all while already unwinding.
+        // A poisoned hazard lock means tracker state cannot be trusted, so
+        // fail closed: record terminal quarantine, wake waiters, and retain
+        // the host count (blocking conflicting access) instead of
+        // decrementing state that may be inconsistent. The same policy
+        // covers a count underflow.
+        let (mut state, poisoned) = match self.tracker.state.lock() {
+            Ok(state) => (state, false),
+            Err(poison) => (poison.into_inner(), true),
+        };
+        if poisoned {
+            if state.quarantined.is_none() {
+                state.quarantined = Some(ExecutionError::SubmissionFailed(
+                    "whole-step hazard lock poisoned during host guard Drop".into(),
+                ));
+                GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH.fetch_add(1, Ordering::Release);
+            }
+            self.tracker.changed.notify_all();
+            return;
+        }
         let count = if self.write {
             &mut state.host_writers
         } else {
             &mut state.host_readers
         };
-        *count = count
-            .checked_sub(1)
-            .expect("whole-step host permit count underflowed");
+        match count.checked_sub(1) {
+            Some(next) => *count = next,
+            None => {
+                if state.quarantined.is_none() {
+                    state.quarantined = Some(ExecutionError::SubmissionFailed(
+                        "whole-step host permit count underflowed during Drop".into(),
+                    ));
+                    GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
         self.tracker.changed.notify_all();
     }
 }
@@ -2722,11 +2745,13 @@ mod phase_a2_1_f3_subprocess_tests {
 
     const CHILD_ENV: &str = "MAGNITUDE_F3_DOUBLE_PANIC_CHILD";
 
-    // This test is invoked by the parent test in a separate test-harness
-    // process. It intentionally must not be caught in-process: the second
-    // panic from the real WholeStepHostGuard::drop is expected to abort.
+    // F3 policy: WholeStepHostGuard::drop must never panic a second time
+    // during unwind. On a poisoned hazard lock it fails closed (terminal
+    // quarantine, host count retained, waiters woken). The child runs in a
+    // separate process so a regression to double-panic/abort is observed
+    // as a signal death instead of taking down the parent harness.
     #[test]
-    fn f3_child_double_panic_aborts_process() {
+    fn f3_child_poisoned_host_guard_drop_fails_closed_without_abort() {
         if std::env::var_os(CHILD_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
             return;
         }
@@ -2736,33 +2761,48 @@ mod phase_a2_1_f3_subprocess_tests {
             .acquire_host(false, false)
             .expect("child must acquire the real whole-step host guard");
 
-        // Poison the exact tracker mutex while preserving the acquired host
-        // guard. Its subsequent Drop will encounter PoisonError::expect.
         let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _state = tracker.state.lock().expect("initial tracker lock");
             panic!("F3 injected mutex poison");
         }));
         assert!(poison.is_err(), "the tracker mutex must be poisoned");
 
-        let _host_guard = host_guard;
-        panic!("F3 primary panic while WholeStepHostGuard is live");
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _host_guard = host_guard;
+            panic!("F3 primary panic while WholeStepHostGuard is live");
+        }));
+        assert!(unwind.is_err(), "the primary panic must unwind exactly once");
+
+        let state = tracker
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            state.quarantined.is_some(),
+            "poisoned host guard Drop must terminally quarantine the tracker"
+        );
+        assert_eq!(
+            state.host_readers, 1,
+            "fail-closed Drop must retain the host count, not decrement untrusted state"
+        );
+        drop(state);
+        eprintln!("F3_CHILD_FAIL_CLOSED_OK");
     }
 
     #[test]
-    fn f3_whole_step_host_guard_second_panic_is_isolated_in_child_process() {
+    fn f3_whole_step_host_guard_poison_drop_does_not_abort_child_process() {
         let executable = std::env::current_exe()
             .expect("the current Rust test executable must be available");
         let output = Command::new(executable)
             .args([
                 "--exact",
-                "driver::phase_a2_1_f3_subprocess_tests::f3_child_double_panic_aborts_process",
+                "driver::phase_a2_1_f3_subprocess_tests::f3_child_poisoned_host_guard_drop_fails_closed_without_abort",
                 "--nocapture",
             ])
             .env(CHILD_ENV, "1")
             .output()
             .expect("F3 child test process must start");
 
-        // Preserve the child's complete diagnostic stream in the parent CI log.
         eprintln!("F3_CHILD_STDOUT_BEGIN");
         eprintln!("{}", String::from_utf8_lossy(&output.stdout));
         eprintln!("F3_CHILD_STDOUT_END");
@@ -2772,8 +2812,8 @@ mod phase_a2_1_f3_subprocess_tests {
 
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            !output.status.success(),
-            "the child must not exit successfully; status: {:?}; stderr: {stderr}",
+            output.status.success(),
+            "the child must exit successfully (no double-panic abort); status: {:?}; stderr: {stderr}",
             output.status,
         );
         #[cfg(unix)]
@@ -2781,19 +2821,11 @@ mod phase_a2_1_f3_subprocess_tests {
             use std::os::unix::process::ExitStatusExt;
             assert_eq!(
                 output.status.signal(),
-                Some(6),
-                "the child must terminate from SIGABRT after the second panic; status: {:?}; stderr: {stderr}",
+                None,
+                "the child must not die by signal; status: {:?}; stderr: {stderr}",
                 output.status,
             );
         }
-        assert!(
-            stderr.contains("stack backtrace:"),
-            "child stderr must include the second-panic backtrace; stderr: {stderr}"
-        );
-        assert!(
-            stderr.contains("<seismic_runtime::driver::WholeStepHostGuard as core::ops::drop::Drop>::drop"),
-            "child stderr must identify the real WholeStepHostGuard::drop frame; stderr: {stderr}"
-        );
         assert!(
             stderr.contains("F3 injected mutex poison"),
             "child stderr must prove the mutex was poisoned; stderr: {stderr}"
@@ -2803,8 +2835,12 @@ mod phase_a2_1_f3_subprocess_tests {
             "child stderr must prove the primary unwind began; stderr: {stderr}"
         );
         assert!(
-            stderr.contains("whole-step hazard lock poisoned"),
-            "child stderr must prove the real guard Drop hit the poisoned lock; stderr: {stderr}"
+            stderr.contains("F3_CHILD_FAIL_CLOSED_OK"),
+            "child must prove fail-closed Drop completed; stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("whole-step hazard lock poisoned"),
+            "guard Drop must not panic on the poisoned lock; stderr: {stderr}"
         );
     }
 }
