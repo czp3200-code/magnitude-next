@@ -59,7 +59,7 @@
 | A23 | 元数据与版本/来源追踪 | 部分实现 | catalog.rs:643；preview.rs:625；lineage.rs | 目录/HF 强锁定+license/lab/intelligence provenance；血统声明式非验证式；本地无版本/来源 | 源码支持 |
 | A24 | 已添加模型上游更新检查 | 已实现 | upstream_updates.rs:54,172 | 每 6h 查 main 移动+内容变化；仅 added 模型 | 源码支持 |
 | A25 | 本地模型删除与 drafter 清理 | 已实现 | custom_models.rs:2200,2240 | 只删自有文件，外部永不触碰；prune refusal 检查 | 源码支持 |
-| A26 | 候选管理入口 | 已实现（入口） | api:327–337；contracts:3263 | inspect/drafters/contexts/assess 齐全；server 实现 8,403 行细节见 C07–C09 | 源码支持 |
+| A26 | 候选管理入口 | 已实现（入口）/待核实（实现） | api:327–337；contracts:3263 | inspect/drafters/contexts/assess 齐全；server 实现 8,403 行细节见 C07–C09 | 源码支持 |
 | A27 | Header 缓存与种子 bundle | 已实现 | header_cache.rs:41,111,123 | 内容寻址、512MiB、LRU、pin+grace、读校验 hash | 源码支持 |
 | A28 | catalog-tool 离线工具链 | 已实现 | catalog-tool main.rs:38 | 子命令齐全；离线工具从环境读 HF_TOKEN（与服务隔离策略不同） | 源码支持 |
 | A29 | Ollama pull HF 反查 | 已实现 | preview.rs:2155 | 按 SHA-256 匹配仓库文件并缓存 | 源码支持 |
@@ -175,4 +175,4 @@
 
 ## 统计勘误（2026-12-15）
 
-A26 的能力定义为“候选管理入口”。inspect/drafters/contexts/assess 入口已存在，候选评估底层实现由本轮 C07–C09 分别审计，因此 A26 按其入口范围记为“已实现（入口）”，不再将同一编号同时计为待核实。A 节修正为已实现 22、部分实现 5、未发现 1、待核实 1；本轮总计修正为 **80 条：已实现 58、部分实现 16、未发现 5、待核实 1**。此分类不代表候选管理所有底层能力均完整，C07–C09 的限定和缺口继续有效。累计勘误见 `M1-COUNT-RECONCILIATION.md`。
+A26 的能力定义为“候选管理入口”。inspect/drafters/contexts/assess 入口已存在，但该条原文同时将底层实现标为待核实，因此 A26 整条仍计为待核实，不得仅凭入口存在将整条改判为已实现。A 节逐条表状态计数为已实现 22、部分实现 5、未发现 1、待核实 1；原摘要 21/6/1/1 的已实现与部分实现各差 1。原记录没有指出具体哪一条造成这项差异，因此不擅自修改其他条目状态。按逐条表复算，本轮总计为 **80 条：已实现 58、部分实现 16、未发现 5、待核实 1**。C07–C09 的限定和缺口继续有效。累计勘误见 `M1-COUNT-RECONCILIATION.md`。
