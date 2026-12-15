@@ -48,6 +48,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Serve {
+        /// Private ICN listener; must be loopback-only. Remote access is provided by ACN.
         #[arg(long, default_value = "127.0.0.1:8080")]
         bind: SocketAddr,
         /// Opaque owner-provided identity echoed by the startup and health protocols.
