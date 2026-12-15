@@ -1,10 +1,10 @@
 # Magnitude M1 审计风险优先级与实施路线
 
-> 文档性质：基于 M1-01 至 M1-09 只读审计及当前缺口登记形成的**风险排序建议**，不是新增源码审计结论，也不代表相关问题已修复或验收通过。  
-> 仓库：`czp3200-code/magnitude-next`  
-> 分支：`fix/p3-reactor-teardown-lifecycle`  
-> 原始 M1 正式交付基线：`6303867bbd382d42a79c6cebc7f0fa889486b781`  
-> 依据文件：`MAGNITUDE-GAP-REGISTER.md`、`MAGNITUDE-ARCHITECTURE-BASELINE.md`、`MAGNITUDE-CAPABILITY-LEDGER.md`、`MAGNITUDE-TARGET-CAPABILITIES.md`、`M1-COUNT-RECONCILIATION.md` 及 M1-01 至 M1-09 审计报告。  
+> 文档性质：基于 M1-01 至 M1-09 只读审计及当前缺口登记形成的**风险排序建议**，不是新增源码审计结论，也不代表相关问题已修复或验收通过。
+> 仓库：`czp3200-code/magnitude-next`
+> 分支：`fix/p3-reactor-teardown-lifecycle`
+> 原始 M1 正式交付基线：`6303867bbd382d42a79c6cebc7f0fa889486b781`
+> 依据文件：`MAGNITUDE-GAP-REGISTER.md`、`MAGNITUDE-ARCHITECTURE-BASELINE.md`、`MAGNITUDE-CAPABILITY-LEDGER.md`、`MAGNITUDE-TARGET-CAPABILITIES.md`、`M1-COUNT-RECONCILIATION.md` 及 M1-01 至 M1-09 审计报告。
 > 统计边界：当前缺口登记包含 G-01 至 G-30，共 30 项。风险级别是本文件给出的工程处理顺序建议，不覆盖或改写原缺口登记中的风险描述。
 
 ## 1. 排序原则
