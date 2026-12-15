@@ -121,6 +121,18 @@ fn main() -> anyhow::Result<()> {
 /// The inference worker runs parallel C++ shader compilation (`glslang` / `spirv-tools`)
 /// across many threads and must keep default per-thread glibc arenas; it trims freed pages
 /// explicitly after model load via `seismic::return_freed_pages()`.
+/// ICN is an owner-managed private service. Remote access is provided by ACN,
+/// which owns the browser/network authentication boundary. ICN has no TLS listener,
+/// so accepting a non-loopback bind would expose its bearer capability in cleartext.
+fn validate_bind_address(bind: SocketAddr) -> anyhow::Result<()> {
+    if !bind.ip().is_loopback() {
+        anyhow::bail!(
+            "ICN may only bind to a loopback address; remote access must go through ACN"
+        );
+    }
+    Ok(())
+}
+
 fn uses_service_heap_policy(command: &Command) -> bool {
     matches!(command, Command::Serve { .. })
 }
@@ -176,6 +188,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
             context_tokens,
             plain,
         } => {
+            validate_bind_address(bind)?;
             magnitude_service_utils::owner::spawn("the allocator's release of free memory", allocator::release_free_memory());
             let bounds = LoadBounds { weight_bound: weight_cap.map(magnitude_executor::WeightBound::Cap), context_tokens, plain };
             let installation = installation::Installation::load(&installation)
@@ -427,6 +440,19 @@ mod tests {
             panic!("expected serve command")
         };
         assert!(exit_on_stdin_eof);
+    }
+
+    #[test]
+    fn icn_bind_is_restricted_to_loopback_addresses() {
+        for address in ["127.0.0.1:8080", "[::1]:8080"] {
+            let bind = address.parse().expect("valid loopback socket address");
+            assert!(validate_bind_address(bind).is_ok(), "{address}");
+        }
+
+        for address in ["0.0.0.0:8080", "[::]:8080", "192.0.2.10:8080"] {
+            let bind = address.parse().expect("valid socket address");
+            assert!(validate_bind_address(bind).is_err(), "{address}");
+        }
     }
 
     #[test]
