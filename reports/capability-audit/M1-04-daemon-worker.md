@@ -7,7 +7,7 @@
 ## 摘要
 
 80 条能力记录（Daemon D01–D30、Worker W01–W22、Instance/Scheduler I01–I28）：
-**已实现 52、部分实现 19、未发现 8、待核实整条 1**（W 分片 18 已实现/3 未发现/1 待核实口径，含 3 处待核实子项；A 14/13/3；C 20/6/2）。
+**已实现 53、部分实现 19、未发现 8、待核实整条 0**（W 分片 18 已实现/3 未发现/1 待核实口径，含 3 处待核实子项；A 14/13/3；C 20/6/2）。
 
 M1-03 三项遗留逐项核实均属实并已修正分层：
 1. 关闭排空：ICN 自身无排空 deadline（standalone 可无限拖）；受管路径 ACN 只给 graceful/force 各 500ms，排空基本必然截断，本质硬杀，靠下载 checkpoint 恢复、在途生成无保证。
@@ -426,3 +426,8 @@ Shutdown → session finish:268 清请求（drop receiver 取消）→ execution
 相邻风险记账（不在本轮扩大修复）：peer graph OutcomeUnknown 处置、wait_word 出错处置。
 
 **下一轮唯一接续任务：M1-05 Agent、Skills 与 Memory 审计。**
+
+
+## 统计勘误（2026-12-15）
+
+W18“host 丢失（worker 侧）”的能力表状态为“已实现”，原轮次汇总却将其漏出已实现清单并计为待核实整条。统一按逐条能力表统计后，M1-04 为 **80 条：已实现 53、部分实现 19、未发现 8、待核实 0**。W18 的 load 期间 host 死亡处理延迟仍是条内待核实子项，不改变整条主状态。累计口径与完整勘误见 `M1-COUNT-RECONCILIATION.md`。
