@@ -450,7 +450,12 @@ mod tests {
             assert!(validate_bind_address(bind).is_ok(), "{address}");
         }
 
-        for address in ["0.0.0.0:8080", "[::]:8080", "192.0.2.10:8080"] {
+        for address in [
+            "0.0.0.0:8080",
+            "[::]:8080",
+            "192.0.2.10:8080",
+            "[::ffff:127.0.0.1]:8080",
+        ] {
             let bind = address.parse().expect("valid socket address");
             assert!(validate_bind_address(bind).is_err(), "{address}");
         }
