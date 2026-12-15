@@ -1,6 +1,6 @@
 # Magnitude 能力账本（M1-01 至 M1-09 汇总）
 
-> 来源：九轮审计记录。状态为记录原文口径；限定词（包内/开发侧/接口/建议层等）保留，勿只按四态解读成熟度。计数双口径见 `累计账本-M1-01至M1-09.md`：自述口径 660 条（已实现 403/部分 171/未发现 79/待核实 7）；逐条复算口径 407/170/77/6（另表外待核实 1）。660 为记录条数，含少量交叉计数，非去重独立能力数。
+> 来源：九轮审计记录。状态为记录原文口径；限定词（包内/开发侧/接口/建议层等）保留，勿只按四态解读成熟度。统一计数口径见 `累计账本-M1-01至M1-09.md`：660 条（已实现 407/部分 170/未发现 77/待核实 6）；另有 M1-05 表外待核实 1 项，不计入 660。660 为记录条数，含少量交叉计数，非去重独立能力数。
 > 基线：M1-01/02 审于 `9113db686`，M1-03~09 审于 `1ca0ab58d`。证据细节（源码位置/调用链/测试/约束/失败行为）以各轮记录为准，本文为索引。
 
 ## 逐轮计数表
@@ -10,13 +10,13 @@
 | M1-01 Inference Engine | M1-01-inference-engine.md | 57 | 49 | 6 | 2 | 0 |
 | M1-02 Seismic | M1-02-seismic.md | 34 | 24 | 7 | 3 | 0 |
 | M1-03 Service/API | M1-03-service-api.md | 91 | 43 | 25 | 21 | 2 |
-| M1-04 Daemon/Worker | M1-04-daemon-worker.md | 80 | 52 | 19 | 8 | 1 |
+| M1-04 Daemon/Worker | M1-04-daemon-worker.md | 80 | 53 | 19 | 8 | 0 |
 | M1-05 Agent/Skills/Memory | M1-05-agent-skills-memory.md | 70 | 39 | 23 | 8 | 0（表外 1） |
-| M1-06 目录/下载/Evaluation | M1-06-catalog-download-evaluation.md | 80 | 57 | 17 | 5 | 1 |
+| M1-06 目录/下载/Evaluation | M1-06-catalog-download-evaluation.md | 80 | 58 | 16 | 5 | 1 |
 | M1-07 硬件/资源 | M1-07-hardware-resources.md | 86 | 45 | 27 | 13 | 1 |
 | M1-08 CLI/Web/Desktop | M1-08-cli-web-desktop.md | 109 | 78 | 23 | 6 | 2 |
-| M1-09 自我优化/受控进化 | M1-09-self-optimization-evolution.md | 53 | 16 | 24 | 13 | 0 |
-| **累计（自述口径）** | | **660** | **403** | **171** | **79** | **7** |
+| M1-09 自我优化/受控进化 | M1-09-self-optimization-evolution.md | 53 | 18 | 24 | 11 | 0 |
+| **累计（逐条复算口径）** | | **660** | **407** | **170** | **77** | **6** |
 
 ## 九大领域归类（索引便利，映射，条目可跨领域）
 
@@ -52,9 +52,9 @@ F01 AllReduce[部]；F02 非AllReduce集合通信[未]；F03 IO读引擎[实]；
 A 路由/协议48：#1 路由组装[实]；#2 Bearer[部]；#3 /health[实]；#4 openapi.json[部]；#5 OpenAPI对账[部]；#6 additionalProperties[部]；#7 Chat非流式[实]；#8 Chat SSE[实]；#9 Chat准入[实]；#10 Chat工具[实]；#11 结构化输出[实]；#12 reasoning[实]；#13 扩展采样[实]；#14 stop/cache[实]；#15 timings[实]；#16 Responses非流式[实]；#17 Responses SSE[部]；#18 sequence_number[实]；#19 Responses WS[实]；#20 WS续接[实]；#21 WS warmup[实]；#22 compaction[实]；#23 hosted工具[部]；#24 function工具[实]；#25 Responses结构化[实]；#26 Anthropic非流式[实]；#27 Anthropic SSE[部]；#28 count_tokens[实]；#29 thinking[实]；#30 Anthropic工具[实]；#31 模板应用[实]；#32 properties[实]；#33 /v1/models[部]；#34 events[实]；#35 n>1[未]；#36 store/续接HTTP[未]；#37 logprobs[未]；#38 多模态[部]；#39 strict[部]；#40 Responses扩展字段[部]；#41 其他OpenAI端点[未]；#42 Chat count_tokens[部]；#43 Anthropic progress[未]；#44 OpenAPI security[未]；#45 Anthropic流式声明[部]；#46 assessments错误声明[部]；#47 未注册路径状态码[待]；#48 三协议端到端[待]。
 B 生命周期/鉴权/并发43：#1 请求超时[未]；#2 body上限[实]；#3 阶段超时[未]；#4 评估超时600s[实]；#5 断开取消[实]；#6 warm不取消[部]；#7 loopback绑定[实]；#8 默认鉴权[未]；#9 Bearer[实]；#10 常数时间比较[实]；#11 权限分级[未]；#12 CORS校验[未]；#13 401格式[部]；#14 非loopback护栏[未]；#15 health免鉴权[实]；#16 parent_control[部]；#17 lease上限[未]；#18 排队上限[未]；#19 inbox有界[未]；#20 429限流[未]；#21 配额租户[未]；#22 cache_salt[实]；#23 warm防饿死[部]；#24 背压503[实]；#25 预算定位[部]；#26 准入422[实]；#27 计划不足503[实]；#28 会话状态[部]；#29 OTLP[实]；#30 脱敏[实]；#31 traceparent[实]；#32 /metrics[未]；#33 health深度[未]；#34 请求ID[部]；#35 token聚合[未]；#36 错误映射[实]；#37 流内错误[部]；#38 关闭信号链[实]；#39 排空超时[未]；#40 分层shutdown[实]；#41 shutdown等待[部]；#42 worker释放分级[部]；#43 重启恢复[部]。
 
-### M1-04 Daemon/Worker（80：自述实52/部19/未8/待1；按表实53/待0）
+### M1-04 Daemon/Worker（80：实53/部19/未8/待0）
 D01 Launcher转发[实]；D02 单实例锁[实]；D03 Owner交接[实]；D04 控制socket[实]；D05 ACN监督重启[实]；D06 启动超时[实]；D07 ICN身份核对[实]；D08 ACN信号[实]；D09 ICN信号[实]；D10 parent watchdog[实]；D11 Worker watchdog[实]；D12 端口接管[实]；D13 登录自启[实]；D14 下载恢复[实]；D15 协作停止[部]；D16 重启[部]；D17 健康检查[部]；D18 ACN关闭有界[部]；D19 排空vs硬上限[部]；D20 watchdog竞态[部]；D21 跨账户Quit[部]；D22 pid记录[部]；D23 持久化边界[部]；D24 Windows路径[部]；D25 二次信号[部]；D26 崩溃回收[部]；D27 容器单实例[部]；D28 周期心跳[未]；D29 pidfile[未]；D30 ICN排空超时[未]。
-W01 spawn[实]；W02 父watchdog[实]；W03 Hello握手[实]；W04 帧传输[实]；W05 一进程一任务[实]；W06 load序列[实]；W07 双形态[实]；W08 session credit[实]；W09 executor接口[实]；W10 优雅关停[实]；W11 心跳探活[未]；W12 崩溃隔离[实]；W13 自动重启重放[未]；W14 热切换[未]；W15 退休证明[实]；W16 quarantine[实]；W17 协议违规处置[实]；W18 host丢失[实,汇总记待]；W19 资源释放[实]；W20 seismic边界[实]；W21 诊断[实]；W22 Measure退休[实]。
+W01 spawn[实]；W02 父watchdog[实]；W03 Hello握手[实]；W04 帧传输[实]；W05 一进程一任务[实]；W06 load序列[实]；W07 双形态[实]；W08 session credit[实]；W09 executor接口[实]；W10 优雅关停[实]；W11 心跳探活[未]；W12 崩溃隔离[实]；W13 自动重启重放[未]；W14 热切换[未]；W15 退休证明[实]；W16 quarantine[实]；W17 协议违规处置[实]；W18 host丢失[实]；W19 资源释放[实]；W20 seismic边界[实]；W21 诊断[实]；W22 Measure退休[实]。
 I01 warm常驻[实]；I02 lease[实]；I03 snapshot[实]；I04 residency状态机[实]；I05 排队抢占[实]；I06 replacement drain[实]；I07 stop加载中[实]；I08 stop Ready[实]；I09 释放升级[实]；I10 idle释放[实]；I11 加载绑定[实]；I12 Scheduler协作[实]；I13 内存压力卸载[实]；I14 失败归因[实]；I15 分级释放[实]；I16 退休隔离[实]；I17 设备持有[实]；I18 删包协调[实]；I19 census[实]；I20 swap恢复[实]；I21 stop未知id[部]；I22 health真实性[部]；I23 关停证明[部]；I24 持久化恢复[部]；I25 reap挂死上界[部]；I26 residency背压[部]；I27 多instance驻留[未]；I28 回收量测证明[未]。
 
 ### M1-05 Agent/Skills/Memory（70：实39/部23/未8，表外待1）
@@ -62,8 +62,8 @@ A01 会话入口[部,无调用方]；A02 链式续跑[实包内]；A03 单回合
 B01 Skills发现[实]；B02 Skills解析[实]；B03 Skills激活[实,无沙箱]；B04 Skills生命周期[未]；B05 Skills死代码[部]；B06 内部Harness[实]；B07 工具派发[实]；B08 Hooks[实]；B09 状态归约[实]；B10 连接服务总线[实]；B11 检测路径[实]；B12 连接巡检[实,不探连通]；B13–B20 八连接器[实,未验真实harness]；B21 内置Skill安装[实]；B22 Pi Companion[部,未接线]；B23 Pi扩展[部,未发布]；B24 远程Setup[实]；B25 CLI connections[实]；B26 Web/Desktop调用链[实]；B27 品牌资产[实]；B28 测试CI[部,路径失效]；B29 自我优化证据[未]。
 C01 memory.md格式[部,零调用]；C02 存储层[部]；C03 提取transcript[部]；C04 job队列[部,无产消]；C05 提取模型调用[未]；C06 长期记忆注入[未]；C07 Memory Ledger[未]；C08 持久化契约[部]；C09 会话存储[部]；C10 会话恢复[实包内]；C11 压缩沉淀[实]；C12 工作记忆[实]；C13 Scratchpad[实]；C14 AGENTS.md消费[实]；C15 语义检索[未]；C16 遗忘保留[部]；C17 ATIF记录[部,不回读]；C18 Observer反思[部,禁用]；C19 ACN Chat持久化[实]；C20 全局记忆[未]。表外待核实：本地provider注册端到端。
 
-### M1-06 目录/下载/Evaluation（80：自述实57/部17/未5/待1；按表实58/部16）
-A01 精选目录[实]；A02 目录lock[实]；A03 digest身份[实]；A04 Release bundle[实]；A05 Explore[实]；A06 目录更新[部,零远程]；A07 HF搜索[实]；A08 搜索缓存[实]；A09 仓库check[实]；A10 不可变快照[实]；A11 快照缓存[实]；A12 凭据配置[实]；A13 凭据存储[部]；A14 凭据权限[部]；A15 失效回退[实]；A16 header预览[实]；A17 缓存隔离[实]；A18 本地注册[部]；A19 本地扫描[实]；A20 发现更新[实]；A21 GGUF校验[实]；A22 来源签名[未]；A23 来源追踪[部]；A24 更新检查[实]；A25 本地删除[实]；A26 候选入口[实入口/待实现]；A27 header缓存[实]；A28 catalog-tool[实]；A29 Ollama反查[实]。
+### M1-06 目录/下载/Evaluation（80：实58/部16/未5/待1）
+A01 精选目录[实]；A02 目录lock[实]；A03 digest身份[实]；A04 Release bundle[实]；A05 Explore[实]；A06 目录更新[部,零远程]；A07 HF搜索[实]；A08 搜索缓存[实]；A09 仓库check[实]；A10 不可变快照[实]；A11 快照缓存[实]；A12 凭据配置[实]；A13 凭据存储[部]；A14 凭据权限[部]；A15 失效回退[实]；A16 header预览[实]；A17 缓存隔离[实]；A18 本地注册[部]；A19 本地扫描[实]；A20 发现更新[实]；A21 GGUF校验[实]；A22 来源签名[未]；A23 来源追踪[部]；A24 更新检查[实]；A25 本地删除[实]；A26 候选入口[实入口]；A27 header缓存[实]；A28 catalog-tool[实]；A29 Ollama反查[实]。
 B01 下载API[实]；B02 bundle去重[实]；B03 路径防护[部]；B04 revision解析[实]；B05 Range续传[部]；B06 重试退避[实]；B07 并发背压[部]；B08 下载限速[未]；B09 空间预留[实]；B10 本地源复用[实]；B11 全文件校验[实]；B12 检查点恢复[部]；B13 blob恢复[部]；B14 原子发布[实]；B15 取消语义[部]；B16 失败确认[实]；B17 重启resume[部]；B18 store装配[实]；B19 header缓存[实]；B20 缓存淘汰[实]；B21 索引缓存[部,无淘汰]；B22 删除引用保留[实]；B23 驻留门禁[实]；B24 drafter清理[实]；B25 垃圾清扫[实]；B26 孤儿GC[未]；B27 加载策略接口[实]；B28 安装后复验[未]；B29 进度投影[实]；B30 凭据错误分类[实]。
 C01 准入verdict[实]；C02 上下文阶梯[实]；C03 速度估算[实,静态]；C04 成本测量[实]；C05 评估池[实]；C06 评估持久化[实]；C07 候选路由[实]；C08 推荐规则[实]；C09 Drafter推荐[实]；C10 加载联动[实]；C11 下载联动[部]；C12 intelligence分[实]；C13 目录枚举[实]；C14 assess CLI[实]；C15 bench基准[实开发侧]；C16 fixtures打分[部]；C17 harness评估[实开发侧]；C18 KL保真[实开发侧]；C19 rig编排[实开发侧]；C20 质量驱动选择[未]；C21 复测策略[部]。
 
@@ -77,7 +77,7 @@ CLI A01 入口[实]；A02 app open[实]；A03 serve[实]；A04 status[实]；A05
 Web B01 路由[实]；B02 Onboarding[实]；B03 状态重连[实]；B04 模型列表[实]；B05 Explore[实]；B06 候选检查[部]；B07 下载删除[实]；B08 加载停止[实]；B09 文件夹[实]；B10 Chat列表[实]；B11 Chat流式[实]；B12 采样设置[实]；B13 Markdown[实]；B14 桌面Connect[实]；B15 浏览器Connect[实非一键]；B16 Other apps[实]；B17 硬件展示[部]；B18 GPU选择[部]；B19 Settings[实]；B20 HF登录[实]；B21 Storage[实]；B22 Network/key[实]；B23 Usage[实]；B24 更新版本[实]；B25 远程sign-in[实容器]；B26 本机免鉴权[部]；B27 key处理[部]；B28 接线总账[实]；B29 死操作[部]；B30 错误空状态[实]；B31 Mock清查[部]；B35 外链[待]；B32 构建[实]；B33 部署[实]；B34 CSP[实]；B36 Web测试[待,零执行]；B37 遥测面[未]；B38 Agent管理面[未]。
 Desktop C01 Electron[实]；C02 单窗口[实]；C03 UI复用[实]；C04 preload隔离[部,sandbox关]；C05 导航护栏[实]；C06 深链[未]；C07 单实例[实]；C08 监督ACN[实]；C09 ICN间接[实]；C10 takeOverPort[部]；C11 loopback RPC[部]；C12 控制面[实]；C13 托盘[实]；C14 托盘状态[部]；C15 Linux托盘恢复[实]；C16 自启[实]；C17 后台启动[实]；C18 退出链[实]；C19 Restart[实]；C20 更新下载[实]；C21 更新安装[部]；C22 信任链[实]；C23 打包[实]；C24 mac打包[部]；C25 Win打包[部]；C26 Linux打包[实]；C27 平台矩阵[实]；C28 菜单CLI注册[部]；C29 renderer恢复[实]；C30 代理外观[实]；C31 窗口状态等[未]；C32 脚手架残留[未,正面]；C33 测试面[部]。
 
-### M1-09 自我优化/受控进化（53：自述实16/部24/未13；逐条实18/未11）
-A01 serving基准[实开发侧]；A02 harness基准[实开发侧]；A03 AB噪声判定[实开发侧]；A04 拓扑门禁[实开发侧]；A05 CI性能回归[未]；A06 kernel自动优化[实]；A07 feedback进化搜索[实,与B15异判]；A08 tuning持久化[实]；A09 测量回填[实]；A10 速度估算[部]；A11 模型推荐[实建议层]；A12 Drafter选择[部]；A13 context定档[实]；A14 draft自适应[实]；A15 专家bank放置[实]；A16 缓存淘汰[实]；A17 调度自适应[未]；A18 资源扩缩[部]；A19 历史记录[部,只记不用]；A20 历史结果库[实开发侧]；A21 健康告警[实开发侧]；A22 优化建议面[未]；A23 自动应用边界[部]；A24 未知处理[实]；A25 优化验证[部]；A26 参数扫描[未]；A27 回归检测总览[部]。
+### M1-09 自我优化/受控进化（53：实18/部24/未11/待0）
+A01 serving基准[实开发侧]；A02 harness基准[实开发侧]；A03 AB噪声判定[实开发侧]；A04 拓扑门禁[实开发侧]；A05 CI性能回归[未]；A06 kernel自动优化[实]；A07 feedback进化搜索[实,compiler内机制]；A08 tuning持久化[实]；A09 测量回填[实]；A10 速度估算[部]；A11 模型推荐[实建议层]；A12 Drafter选择[部]；A13 context定档[实]；A14 draft自适应[实]；A15 专家bank放置[实]；A16 缓存淘汰[实]；A17 调度自适应[未]；A18 资源扩缩[部]；A19 历史记录[部,只记不用]；A20 历史结果库[实开发侧]；A21 健康告警[实开发侧]；A22 优化建议面[未]；A23 自动应用边界[部]；A24 未知处理[实]；A25 优化验证[部]；A26 参数扫描[未]；A27 回归检测总览[部]。
 B01 ATIF经验[部]；B02 原始记录[部]；B03 Compaction反思[部]；B04 Observer[部禁用]；B05 Autopilot[部禁用]；B06 记忆文件[部脚手架]；B07 提取管线[部断裂]；B08 提取模型调用[未]；B09 Memory Ledger[未]；B10 记忆注入检索[未]；B11 Skills加载[部无宿主]；B12 Skills生命周期[未]；B13 内置Skill同步[实]；B14 候选管理[未]；B15 Feedback候选搜索[部未启用]；B16 评估门[未]；B17 Seismic评估[部]；B18 自动Policy[部]；B19 人工审批门[未]；B20 更新审批[部]；B21 发布promote[实]；B22 应用回滚[部]；B23 Shadow VCS[部关闭]；B24 配置回滚[部]；B25 进化追踪[部碎片]；B26 未知处置[部]。
 分片 C 声称核查 C1–C14 不计入 53 条。
