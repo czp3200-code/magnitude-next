@@ -198,10 +198,18 @@ def main() -> int:
             env["MAGNITUDE_ICN_AUTH_TOKEN"] = LEGACY
             env["RUST_LOG"] = "error"
             stderr_path = Path(temporary) / "icn.stderr.log"
+            model_store = Path(temporary) / "model-store"
+            cache_root = Path(temporary) / "cache"
+            model_store.mkdir()
+            cache_root.mkdir()
+            report["modelStore"] = str(model_store)
+            report["cacheRoot"] = str(cache_root)
             with stderr_path.open("w", encoding="utf-8") as stderr_file:
                 child = subprocess.Popen(
                     [str(installed_binary), "serve", "--bind", "127.0.0.1:0",
                      "--instance-id", "g03-real-process",
+                     "--model-store", str(model_store),
+                     "--cache-root", str(cache_root),
                      "--exit-on-stdin-eof", "--installation", str(declaration)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_file,
                     text=True, bufsize=1, env=env,
