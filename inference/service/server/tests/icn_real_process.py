@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Exercise the installed ICN executable as a real child process.
+
+The test deliberately uses only the Python standard library so it can run on a clean
+GitHub Actions Linux runner without adding another test framework.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+MANAGEMENT = "g03-management-capability"
+INFERENCE = "g03-inference-capability"
+LEGACY = "g03-legacy-capability"
+WRONG = "g03-not-a-capability"
+READY_PREFIX = "MAGNITUDE_ICN_READY "
+
+
+def http(origin: str, path: str, token: str | None = None,
+         method: str = "GET", body: Any = None) -> tuple[int, bytes]:
+    headers = {}
+    data = None
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        origin + path, data=data, headers=headers, method=method
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def build_installation(binary: Path, bundle: Path, root: Path,
+                       native_build: str) -> Path:
+    bin_dir = root / "bin"
+    catalog_dir = root / "catalog"
+    bin_dir.mkdir(parents=True)
+    catalog_dir.mkdir(parents=True)
+    installed_binary = bin_dir / (binary.name)
+    installed_bundle = catalog_dir / "model-planner-inputs.bundle"
+    shutil.copy2(binary, installed_binary)
+    shutil.copy2(bundle, installed_bundle)
+    (root / "runtime").mkdir()
+    declaration = root / "installation.json"
+    declaration.write_text(
+        json.dumps({"schemaVersion": 1, "nativeBuild": native_build}) + "\n",
+        encoding="utf-8",
+    )
+    for path in (installed_binary, installed_bundle, declaration):
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
+                f"invalid installation file: {path}")
+    require((root / "runtime").is_dir() and not (root / "runtime").is_symlink(),
+            "runtime must be a real directory")
+    return declaration
+
+
+def wait_for_ready(process: subprocess.Popen[str], stderr_path: Path,
+                   timeout: float = 90) -> dict[str, Any]:
+    require(process.stdout is not None, "child stdout is not captured")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            break
+        readable, _, _ = select.select([process.stdout], [], [], 0.25)
+        if not readable:
+            continue
+        line = process.stdout.readline()
+        if not line:
+            break
+        if line.startswith(READY_PREFIX):
+            return json.loads(line[len(READY_PREFIX):])
+    details = stderr_path.read_text(encoding="utf-8", errors="replace")[-12000:]
+    raise AssertionError(
+        f"ICN did not emit readiness within {timeout}s; exit={process.poll()}; "
+        f"stderr tail:\n{details}"
+    )
+
+
+def expect_startup_rejection(binary: Path, declaration: Path,
+                             env: dict[str, str], expected: str) -> str:
+    process = subprocess.Popen(
+        [str(binary), "serve", "--bind", "127.0.0.1:0",
+         "--instance-id", "g03-negative-startup",
+         "--exit-on-stdin-eof", "--installation", str(declaration)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )
+    stdout, stderr = process.communicate(timeout=30)
+    require(process.returncode != 0, "invalid startup credentials/installation unexpectedly succeeded")
+    require(READY_PREFIX not in stdout, "invalid startup emitted a readiness record")
+    require(expected in stderr, f"startup rejection did not explain {expected!r}: {stderr[-4000:]}")
+    return stderr[-4000:]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", required=True, type=Path)
+    parser.add_argument("--planner-bundle", required=True, type=Path)
+    parser.add_argument("--report", required=True, type=Path)
+    args = parser.parse_args()
+
+    report: dict[str, Any] = {
+        "schemaVersion": 1,
+        "test": "G-03 real ICN process acceptance",
+        "binary": str(args.binary.resolve()),
+        "plannerBundle": str(args.planner_bundle.resolve()),
+        "checks": [],
+        "passed": False,
+    }
+    child: subprocess.Popen[str] | None = None
+    try:
+        binary = args.binary.resolve(strict=True)
+        bundle = args.planner_bundle.resolve(strict=True)
+        require(binary.is_file() and os.access(binary, os.X_OK),
+                f"formal ICN binary is not executable: {binary}")
+        require(bundle.is_file() and bundle.stat().st_size > 0,
+                f"planner bundle is missing or empty: {bundle}")
+
+        version = subprocess.run(
+            [str(binary), "version", "--json"], check=True, capture_output=True,
+            text=True, timeout=30,
+        )
+        identity = json.loads(version.stdout)
+        native_build = identity.get("native_build") or identity.get("nativeBuild")
+        require(isinstance(native_build, str) and native_build.strip(),
+                "binary version identity has no native_build")
+        report["nativeBuild"] = native_build
+        report["checks"].append("formal binary identity and planner bundle verified")
+
+        with tempfile.TemporaryDirectory(prefix="magnitude-g03-icn-") as temporary:
+            root = Path(temporary) / "installation"
+            declaration = build_installation(binary, bundle, root, native_build)
+            installed_binary = root / "bin" / binary.name
+
+            base_env = os.environ.copy()
+            for name in (
+                "MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN",
+                "MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN",
+                "MAGNITUDE_ICN_AUTH_TOKEN",
+            ):
+                base_env.pop(name, None)
+
+            # The old single-token environment variable is deliberately present. It must not
+            # satisfy either of the two required startup capabilities.
+            legacy_env = base_env.copy()
+            legacy_env["MAGNITUDE_ICN_AUTH_TOKEN"] = LEGACY
+            report["legacyEnvironmentRejection"] = expect_startup_rejection(
+                installed_binary, declaration, legacy_env,
+                "missing MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN",
+            )
+            report["checks"].append("legacy single-token environment rejected")
+
+            management_only = base_env.copy()
+            management_only["MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN"] = MANAGEMENT
+            report["missingInferenceEnvironmentRejection"] = expect_startup_rejection(
+                installed_binary, declaration, management_only,
+                "missing MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN",
+            )
+            report["checks"].append("missing inference environment credential rejected")
+
+            invalid_root = Path(temporary) / "invalid-installation"
+            invalid_declaration = build_installation(
+                binary, bundle, invalid_root, "deliberately-wrong-native-build"
+            )
+            invalid_env = base_env.copy()
+            invalid_env["MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN"] = MANAGEMENT
+            invalid_env["MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN"] = INFERENCE
+            expect_startup_rejection(
+                invalid_root / "bin" / binary.name, invalid_declaration,
+                invalid_env, "native build does not match",
+            )
+            report["checks"].append("native-build installation integrity mismatch rejected")
+
+            env = base_env.copy()
+            env["MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN"] = MANAGEMENT
+            env["MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN"] = INFERENCE
+            env["MAGNITUDE_ICN_AUTH_TOKEN"] = LEGACY
+            env["RUST_LOG"] = "error"
+            stderr_path = Path(temporary) / "icn.stderr.log"
+            with stderr_path.open("w", encoding="utf-8") as stderr_file:
+                child = subprocess.Popen(
+                    [str(installed_binary), "serve", "--bind", "127.0.0.1:0",
+                     "--instance-id", "g03-real-process",
+                     "--exit-on-stdin-eof", "--installation", str(declaration)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_file,
+                    text=True, bufsize=1, env=env,
+                )
+                startup = wait_for_ready(child, stderr_path)
+                require(startup.get("type") == "icn_ready", "unexpected readiness record type")
+                require(startup.get("pid") == child.pid,
+                        f"readiness PID {startup.get('pid')} != child PID {child.pid}")
+                require(startup.get("instanceId") == "g03-real-process",
+                        "readiness instance id mismatch")
+                origin = startup.get("origin")
+                require(isinstance(origin, str) and origin.startswith("http://127.0.0.1:"),
+                        f"readiness origin is not loopback: {origin!r}")
+                report["startup"] = startup
+                report["checks"].append("real process readiness, origin, instance ID and PID verified")
+
+                status, body = http(origin, "/health")
+                require(status == 200 and json.loads(body).get("ready") is True,
+                        f"health readiness failed: {status} {body!r}")
+                status, management_body = http(origin, "/api/v1/hardware", MANAGEMENT)
+                require(status == 200, f"management capability rejected: {status} {management_body!r}")
+                status, inference_body = http(origin, "/v1/models", INFERENCE)
+                require(status == 200, f"inference capability rejected: {status} {inference_body!r}")
+                report["checks"].append("management and inference capabilities accepted on their own routes")
+
+                management_route = "/api/v1/model-store"
+                inference_route = "/v1/models"
+                rejected = [
+                    ("missing-management", management_route, None, "GET"),
+                    ("legacy-management", management_route, LEGACY, "GET"),
+                    ("wrong-management", management_route, WRONG, "GET"),
+                    ("inference-on-management", management_route, INFERENCE, "GET"),
+                    ("missing-inference", inference_route, None, "GET"),
+                    ("legacy-inference", inference_route, LEGACY, "GET"),
+                    ("wrong-inference", inference_route, WRONG, "GET"),
+                    ("management-on-inference", inference_route, MANAGEMENT, "GET"),
+                ]
+                for label, path, token, method in rejected:
+                    status, response_body = http(origin, path, token, method)
+                    require(status == 401,
+                            f"{label} should be 401, got {status}: {response_body!r}")
+                report["checks"].append(
+                    "missing, legacy, wrong and cross-role HTTP credentials rejected"
+                )
+
+                before_status, before_body = http(origin, management_route, MANAGEMENT)
+                require(before_status == 200, "cannot read management state before negative writes")
+                before = json.loads(before_body)
+                for label, token in (
+                    ("missing", None), ("legacy", LEGACY), ("wrong", WRONG),
+                    ("inference-cross-role", INFERENCE),
+                ):
+                    status, response_body = http(
+                        origin, management_route, token, "PUT", {"path": "/tmp/unauthorized"}
+                    )
+                    require(status == 401,
+                            f"unauthorized management mutation {label} returned {status}: {response_body!r}")
+                after_status, after_body = http(origin, management_route, MANAGEMENT)
+                require(after_status == 200, "cannot read management state after negative writes")
+                after = json.loads(after_body)
+                require(before == after,
+                        f"rejected management writes changed state: before={before!r}, after={after!r}")
+                report["checks"].append(
+                    "rejected management mutations returned 401 and left state unchanged"
+                )
+                require(child.poll() is None, "ICN exited unexpectedly during HTTP checks")
+                report["checks"].append("service remained alive throughout HTTP checks")
+
+                require(child.stdin is not None, "child stdin is unavailable")
+                child.stdin.close()
+                child.stdin = None
+                exit_code = child.wait(timeout=45)
+                require(exit_code == 0, f"ICN graceful stdin-EOF shutdown returned {exit_code}")
+                report["normalExitCode"] = exit_code
+                report["checks"].append("stdin EOF triggered normal graceful process exit")
+                child = None
+
+        report["passed"] = True
+        return_code = 0
+    except Exception as error:
+        report["error"] = f"{type(error).__name__}: {error}"
+        return_code = 1
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(report, indent=2))
+    return return_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
