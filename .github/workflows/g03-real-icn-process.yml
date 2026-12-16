@@ -80,13 +80,27 @@ jobs:
             --planner-bundle "$RUNNER_TEMP/model-planner-inputs.bundle" \
             --report artifacts/g03-real-process/acceptance-report.json
 
+      - name: Preserve source and binary integrity evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/g03-real-process
+          cp inference/service/server/tests/icn_real_process.py artifacts/g03-real-process/
+          cp .github/workflows/g03-real-icn-process.yml artifacts/g03-real-process/
+          if test -x "$CARGO_TARGET_DIR/release/magnitude-inference"; then
+            sha256sum "$CARGO_TARGET_DIR/release/magnitude-inference" \
+              > artifacts/g03-real-process/binary-sha256.txt
+            stat "$CARGO_TARGET_DIR/release/magnitude-inference" \
+              > artifacts/g03-real-process/binary-stat.txt
+          fi
+          git rev-parse HEAD > artifacts/g03-real-process/commit-sha.txt
       - name: Upload independent G-03 acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: g03-real-icn-process-acceptance-${{ github.run_id }}
           path: |
-            artifacts/g03-real-process/acceptance-report.json
+            artifacts/g03-real-process/
             ${{ runner.temp }}/g03-checkout-evidence.json
           if-no-files-found: warn
           retention-days: 90
