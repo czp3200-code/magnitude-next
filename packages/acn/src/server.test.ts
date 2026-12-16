@@ -90,7 +90,8 @@ describe("ACN public HTTP listener", () => {
       yield* installAcnHealthRoutes(publicRouter, lifecycle, remote)
       yield* installAcnPublicRoutes(publicRouter, lifecycle, {
         origin: new URL(icnOrigin),
-        clientOptions: { headers: { authorization: "Bearer private-icn" } },
+        managementClientOptions: { headers: { authorization: "Bearer private-management" } },
+        inferenceClientOptions: { headers: { authorization: "Bearer private-icn" } },
       }, remote)
       const origin = loopbackOrigin(yield* listen(publicRouter, 0))
       expect(ACN_PUBLIC_PORT).toBe(10100)
@@ -166,7 +167,7 @@ describe("ACN network access", () => {
       const publicRouter = yield* HttpLayerRouter.make
       const remoteAccess = yield* makeRemoteAccess(network)
       yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess)
-      yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL(icnOrigin), clientOptions: { headers: {} } }, remoteAccess)
+      yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL(icnOrigin), managementClientOptions: { headers: {} }, inferenceClientOptions: { headers: {} } }, remoteAccess)
       const port = yield* listen(publicRouter, 0, "0.0.0.0")
       const rpcRouter = yield* HttpLayerRouter.make
       yield* rpcRouter.add("POST", "/rpc", Effect.succeed(HttpServerResponse.text("local-dispatched")))
@@ -234,7 +235,7 @@ describe("ACN network access", () => {
       const publicRouter = yield* HttpLayerRouter.make
       const remoteAccess = yield* makeRemoteAccess(network, undefined, true)
       yield* installAcnHealthRoutes(publicRouter, lifecycle, remoteAccess, true)
-      yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL("http://127.0.0.1:1"), clientOptions: { headers: {} } }, remoteAccess)
+      yield* installAcnPublicRoutes(publicRouter, lifecycle, { origin: new URL("http://127.0.0.1:1"), managementClientOptions: { headers: {} }, inferenceClientOptions: { headers: {} } }, remoteAccess)
       const port = yield* listen(publicRouter, 0, "0.0.0.0")
       const AllowedRpc = Rpc.make("Allowed", { success: Schema.String })
       const LocalOnlyRpc = Rpc.make("LocalOnly", { success: Schema.String })
