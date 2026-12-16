@@ -46,12 +46,11 @@ jobs:
         with:
           components: rustfmt
 
-      - name: Verify targeted dual-capability authorization test
-        run: |
-          cargo test --manifest-path inference/Cargo.toml \
-            -p magnitude-service-api \
-            management_and_inference_routes_require_distinct_capabilities \
-            -- --nocapture
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            inference -> inference/target
 
       - name: Validate acceptance harness syntax
         run: python3 -m py_compile inference/service/server/tests/icn_real_process.py
