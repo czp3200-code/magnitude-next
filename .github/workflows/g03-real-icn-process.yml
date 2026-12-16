@@ -1,0 +1,90 @@
+name: G-03 real ICN process acceptance
+
+on:
+  push:
+    branches:
+      - fix/p3-reactor-teardown-lifecycle
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g03-real-icn-\${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  real-process:
+    name: real-process-http-and-lifecycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TARGET_DIR: \${{ github.workspace }}/inference/target
+    steps:
+      # actions/checkout's post-job cleanup invokes git submodule foreach even when
+      # submodules=false. This repo has a gitlink without a .gitmodules URL; fetch the exact
+      # SHA directly and avoid that broken cleanup path.
+      - name: Fetch exact commit without checkout submodule cleanup
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/\${GITHUB_REPOSITORY}.git"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth_header" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf '{"commit":"%s","checkout":"manual-no-submodule-cleanup"}\n' \
+            "$GITHUB_SHA" > "$RUNNER_TEMP/g03-checkout-evidence.json"
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Verify targeted dual-capability authorization test
+        run: |
+          cargo test --manifest-path inference/Cargo.toml \
+            -p magnitude-service-api \
+            management_and_inference_routes_require_distinct_capabilities \
+            -- --exact --nocapture
+
+      - name: Build verified model planner installation bundle
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/icn-model-store" "$RUNNER_TEMP/icn-cache"
+          cargo run --release --manifest-path inference/Cargo.toml \
+            -p magnitude-service-catalog-tool -- \
+            build-bundle \
+            --output "$RUNNER_TEMP/model-planner-inputs.bundle" \
+            --model-store "$RUNNER_TEMP/icn-model-store" \
+            --cache-root "$RUNNER_TEMP/icn-cache"
+          test -s "$RUNNER_TEMP/model-planner-inputs.bundle"
+
+      - name: Build formal ICN service binary
+        run: |
+          cargo build --release --manifest-path inference/Cargo.toml \
+            -p magnitude-service-server --bin magnitude-inference
+          test -x "$CARGO_TARGET_DIR/release/magnitude-inference"
+
+      - name: Run real process, readiness, HTTP authorization and graceful-exit acceptance
+        run: |
+          python3 inference/service/server/tests/icn_real_process.py \
+            --binary "$CARGO_TARGET_DIR/release/magnitude-inference" \
+            --planner-bundle "$RUNNER_TEMP/model-planner-inputs.bundle" \
+            --report artifacts/g03-real-process/acceptance-report.json
+
+      - name: Upload independent G-03 acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g03-real-icn-process-acceptance-\${{ github.run_id }}
+          path: |
+            artifacts/g03-real-process/acceptance-report.json
+            \${{ runner.temp }}/g03-checkout-evidence.json
+          if-no-files-found: warn
+          retention-days: 90
