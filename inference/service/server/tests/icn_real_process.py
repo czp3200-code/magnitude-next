@@ -292,7 +292,7 @@ def main() -> int:
                 require(child.stdin is not None, "child stdin is unavailable")
                 # A clean shutdown is an explicit parent protocol command. Closing stdin
                 # means parent loss and must terminate the process group with exit 91.
-                child.stdin.write(json.dumps({"type": "shutdown"}) + "\\n")
+                child.stdin.write(json.dumps({"type": "shutdown"}) + "\n")
                 child.stdin.flush()
                 exit_code = child.wait(timeout=45)
                 require(exit_code == 0, f"ICN graceful shutdown command returned {exit_code}")
