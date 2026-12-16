@@ -16,8 +16,11 @@ import {
 
 const icn = {
   origin: new URL("http://127.0.0.1:9999"),
-  clientOptions: {
-    headers: { authorization: "Bearer private-icn-token" },
+  managementClientOptions: {
+    headers: { authorization: "Bearer private-management-token" },
+  },
+  inferenceClientOptions: {
+    headers: { authorization: "Bearer private-inference-token" },
   },
 }
 
@@ -74,7 +77,7 @@ describe("Anthropic inference gateway", () => {
 
     expect(result.status).toBe(200)
     expect(forwarded?.url).toBe("http://127.0.0.1:9999/anthropic/v1/messages")
-    expect(forwarded?.headers.get("authorization")).toBe("Bearer private-icn-token")
+    expect(forwarded?.headers.get("authorization")).toBe("Bearer private-inference-token")
     expect(forwarded?.headers.get("x-api-key")).toBeNull()
     expect(forwarded?.headers.get("magnitude-gateway-model")).toBe(
       "anthropic-local/canonical:model",
@@ -161,7 +164,8 @@ describe("Anthropic inference gateway", () => {
       "http://127.0.0.1:9999/api/v1/instances",
       "http://127.0.0.1:9999/anthropic/v1/messages",
     ])
-    expect(requests[1]?.headers.get("authorization")).toBe("Bearer private-icn-token")
+    expect(requests[0]?.headers.get("authorization")).toBe("Bearer private-management-token")
+    expect(requests[1]?.headers.get("authorization")).toBe("Bearer private-inference-token")
     expect(requests[1]?.headers.get("magnitude-gateway-model")).toBe("anthropic-local/ready:model")
     expect(await requests[1]?.json()).toMatchObject({ model: "ready:model", max_tokens: 4 })
   })
@@ -491,7 +495,7 @@ describe("Codex inference gateway", () => {
     )
 
     expect(forwarded?.url).toBe("http://127.0.0.1:9999/v1/responses")
-    expect(forwarded?.headers.get("authorization")).toBe("Bearer private-icn-token")
+    expect(forwarded?.headers.get("authorization")).toBe("Bearer private-inference-token")
     expect(forwarded?.headers.get("x-api-key")).toBeNull()
     expect(await forwarded?.text()).toBe(body.replace(
       `"${LOCAL_CODEX_MODEL_PREFIX}canonical:model"`,
@@ -699,7 +703,7 @@ describe("Codex WebSocket gateway", () => {
     expect(target._tag).toBe("Target")
     if (target._tag !== "Target") return
     expect(target.url.href).toBe("ws://127.0.0.1:9999/v1/responses")
-    expect(target.headers.get("authorization")).toBe("Bearer private-icn-token")
+    expect(target.headers.get("authorization")).toBe("Bearer private-inference-token")
     expect(new TextDecoder().decode(target.firstMessage as Uint8Array)).toBe(
       firstMessage.replace(`${LOCAL_CODEX_MODEL_PREFIX}canonical:model`, "canonical:model"),
     )
@@ -735,7 +739,7 @@ describe("generic Anthropic inference proxy", () => {
       },
     )
     expect(forwarded?.url).toBe("http://127.0.0.1:9999/anthropic/v1/models?source=generic")
-    expect(forwarded?.headers.get("authorization")).toBe("Bearer private-icn-token")
+    expect(forwarded?.headers.get("authorization")).toBe("Bearer private-inference-token")
     expect(await response.json()).toEqual({ generic: true })
   })
 })
@@ -955,7 +959,7 @@ describe("forwarded body headers", () => {
     expect(target.headers.get("content-digest")).toBeNull()
     expect(target.headers.get("openai-beta")).toBe("responses_websockets=2026-02-06")
     expect(target.headers.get("authorization")).toBe(
-      target.route === "local" ? "Bearer private-icn-token" : "Bearer caller-token",
+      target.route === "local" ? "Bearer private-inference-token" : "Bearer caller-token",
     )
     describesSource(sourceHeaders)
   })
@@ -1057,7 +1061,7 @@ describe("forwarded body headers", () => {
     )
     expect(chatResponse.status).toBe(200)
     expect(calls[1]!.url).toBe("http://127.0.0.1:9999/v1/chat/completions")
-    expect(calls[1]!.auth).toBe("Bearer private-icn-token")
+    expect(calls[1]!.auth).toBe("Bearer private-inference-token")
     expect(JSON.parse(calls[1]!.body)).toEqual({ model: "hf:org/model:Q4_K_M", messages: [] })
 
     // Unprefixed legacy model IDs continue to pass through.

@@ -3,7 +3,8 @@ import { proxyInferenceWebRequest } from "./server"
 
 const target = {
   origin: new URL("http://127.0.0.1:43210/"),
-  clientOptions: { headers: { authorization: "Bearer private-icn" } },
+  managementClientOptions: { headers: { authorization: "Bearer private-management" } },
+  inferenceClientOptions: { headers: { authorization: "Bearer private-inference" } },
 }
 
 describe("ACN inference proxy", () => {
@@ -51,7 +52,7 @@ describe("ACN inference proxy", () => {
     ), target, fetchTarget, signal)
 
     expect(forwardedUrl).toBe("http://127.0.0.1:43210/v1/chat/completions?stream=true")
-    expect(new Headers(forwarded?.headers).get("authorization")).toBe("Bearer private-icn")
+    expect(new Headers(forwarded?.headers).get("authorization")).toBe("Bearer private-inference")
     expect(new Headers(forwarded?.headers).has("x-magnitude-acn-id")).toBe(false)
     expect(forwarded?.signal).toBe(signal)
     expect(await new Response(forwarded?.body).text()).toBe("request bytes")

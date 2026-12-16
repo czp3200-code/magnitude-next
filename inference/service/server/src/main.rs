@@ -57,9 +57,12 @@ enum Command {
         /// Exit when the private owning process closes stdin.
         #[arg(long)]
         exit_on_stdin_eof: bool,
-        /// Private owner capability. Prefer the environment-backed form used by managed launch.
-        #[arg(long, env = "MAGNITUDE_ICN_AUTH_TOKEN", hide_env_values = true)]
-        auth_token: Option<String>,
+        /// Required private management capability supplied only through the process environment.
+        #[arg(env = "MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN", hide_env_values = true)]
+        management_auth_token: Option<String>,
+        /// Required private inference capability supplied only through the process environment.
+        #[arg(env = "MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN", hide_env_values = true)]
+        inference_auth_token: Option<String>,
         /// Magnitude-owned model inventory and Hugging Face cache root.
         #[arg(long, visible_alias = "models-dir")]
         model_store: Option<PathBuf>,
@@ -134,6 +137,27 @@ fn validate_bind_address(bind: SocketAddr) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_auth_tokens(
+    management: Option<String>,
+    inference: Option<String>,
+) -> anyhow::Result<(String, String)> {
+    let management = management.context("missing MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN")?;
+    let inference = inference.context("missing MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN")?;
+    anyhow::ensure!(
+        !management.is_empty(),
+        "management authorization must not be empty"
+    );
+    anyhow::ensure!(
+        !inference.is_empty(),
+        "inference authorization must not be empty"
+    );
+    anyhow::ensure!(
+        management != inference,
+        "management and inference authorization must be distinct"
+    );
+    Ok((management, inference))
+}
+
 fn uses_service_heap_policy(command: &Command) -> bool {
     matches!(command, Command::Serve { .. })
 }
@@ -179,7 +203,8 @@ async fn run(command: Command) -> anyhow::Result<()> {
             bind,
             instance_id,
             exit_on_stdin_eof: _,
-            auth_token,
+            management_auth_token,
+            inference_auth_token,
             model_store,
             cache_root,
             local_models_config,
@@ -190,6 +215,8 @@ async fn run(command: Command) -> anyhow::Result<()> {
             plain,
         } => {
             validate_bind_address(bind)?;
+            let (management_auth_token, inference_auth_token) =
+                validate_auth_tokens(management_auth_token, inference_auth_token)?;
             magnitude_service_utils::owner::spawn("the allocator's release of free memory", allocator::release_free_memory());
             let bounds = LoadBounds { weight_bound: weight_cap.map(magnitude_executor::WeightBound::Cap), context_tokens, plain };
             let installation = installation::Installation::load(&installation)
@@ -258,9 +285,9 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 .with_hardware_devices(Arc::new(runtime.clone()))
                 .with_model_store(Arc::new(runtime.clone()))
                 .with_model_controller(Arc::new(runtime.clone()));
-            if let Some(auth_token) = auth_token {
-                state = state.with_authorization(auth_token);
-            }
+            state = state
+                .with_management_authorization(management_auth_token)
+                .with_inference_authorization(inference_auth_token);
             let serving = magnitude_serving::Serving::new(Arc::new(runtime.clone()));
             let listener = tokio::net::TcpListener::bind(bind)
                 .await
@@ -352,6 +379,15 @@ async fn interrupt_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_missing_or_reused_authorization_capabilities() {
+        assert!(validate_auth_tokens(None, Some("inference".to_owned())).is_err());
+        assert!(validate_auth_tokens(Some("management".to_owned()), None).is_err());
+        assert!(validate_auth_tokens(Some("same".to_owned()), Some("same".to_owned())).is_err());
+        assert!(validate_auth_tokens(Some(String::new()), Some("inference".to_owned())).is_err());
+        assert!(validate_auth_tokens(Some("management".to_owned()), Some("inference".to_owned())).is_ok());
+    }
 
     #[test]
     fn inventory_flag_aliases_parse() {

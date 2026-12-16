@@ -55,7 +55,10 @@ const anthropicGatewayError = (
 
 export interface InferenceProxyTarget {
   readonly origin: URL
-  readonly clientOptions: {
+  readonly managementClientOptions: {
+    readonly headers?: Readonly<Record<string, string>>
+  }
+  readonly inferenceClientOptions: {
     readonly headers?: Readonly<Record<string, string>>
   }
 }
@@ -155,7 +158,7 @@ const localAuthorization = (
 ): void => {
   headers.delete("authorization")
   headers.delete("x-api-key")
-  const authorization = icn.clientOptions.headers?.authorization
+  const authorization = icn.inferenceClientOptions.headers?.authorization
   if (authorization !== undefined) headers.set("authorization", authorization)
 }
 
@@ -497,7 +500,10 @@ const loadedLocalModel = async (
   signal: AbortSignal,
 ): Promise<string | undefined> => {
   const { headers } = forwardedRequest(source.headers, noBody)
-  localAuthorization(headers, icn)
+  headers.delete("authorization")
+  headers.delete("x-api-key")
+  const authorization = icn.managementClientOptions.headers?.authorization
+  if (authorization !== undefined) headers.set("authorization", authorization)
   const response = await fetchTarget(new URL("/api/v1/instances", icn.origin), {
     method: "GET",
     headers,

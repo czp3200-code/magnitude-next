@@ -95,7 +95,8 @@ pub struct AppState {
     hugging_face_catalog: Option<Arc<dyn HuggingFaceModelCatalog>>,
     model_controller: Option<Arc<dyn ModelInstanceController>>,
     identity: ServerIdentity,
-    authorization: Option<Arc<str>>,
+    management_authorization: Option<Arc<str>>,
+    inference_authorization: Option<Arc<str>>,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
@@ -223,7 +224,8 @@ impl AppState {
             hugging_face_catalog: None,
             model_controller: None,
             identity: ServerIdentity::default(),
-            authorization: None,
+            management_authorization: None,
+            inference_authorization: None,
             shutdown: None,
         }
     }
@@ -286,8 +288,13 @@ impl AppState {
         self
     }
 
-    pub fn with_authorization(mut self, capability: impl Into<Arc<str>>) -> Self {
-        self.authorization = Some(capability.into());
+    pub fn with_management_authorization(mut self, capability: impl Into<Arc<str>>) -> Self {
+        self.management_authorization = Some(capability.into());
+        self
+    }
+
+    pub fn with_inference_authorization(mut self, capability: impl Into<Arc<str>>) -> Self {
+        self.inference_authorization = Some(capability.into());
         self
     }
     pub fn with_shutdown(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
@@ -296,10 +303,9 @@ impl AppState {
     }
 }
 
-/// The service router: management routes plus the engine's protocol routes
-/// (`magnitude_serving`), both behind the owner capability.
+/// The service router keeps management control and inference protocol authorization separate.
 pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
-    let mut protected = Router::new()
+    let mut management = Router::new()
         .route("/api/v1/hardware", get(hardware))
         .route(
             "/api/v1/hardware/devices",
@@ -378,20 +384,28 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
             "/api/v1/sources/hugging-face/credential",
             put(configure_hugging_face_credential),
         )
-        .route("/v1/models", get(standard_models))
         .route("/openapi.json", get(serve_openapi))
+        .with_state(state.clone());
+    if let Some(capability) = state.management_authorization.clone() {
+        management = management.route_layer(middleware::from_fn_with_state(capability, authorize));
+    }
+
+    // /v1/models and every route supplied by magnitude_serving are inference surfaces,
+    // including its /api/v1 chat-template and model-properties endpoints.
+    let mut inference = Router::new()
+        .route("/v1/models", get(standard_models))
         .with_state(state.clone())
         .merge(magnitude_serving::router(serving));
-    if let Some(capability) = state.authorization.clone() {
-        protected = protected.route_layer(middleware::from_fn_with_state(capability, authorize));
+    if let Some(capability) = state.inference_authorization.clone() {
+        inference = inference.route_layer(middleware::from_fn_with_state(capability, authorize));
     }
+
     Router::new()
         .route("/health", get(health))
         .with_state(state)
-        .merge(protected)
-        .layer(DefaultBodyLimit::max(
-            magnitude_serving::MAX_HTTP_BODY_BYTES,
-        ))
+        .merge(management)
+        .merge(inference)
+        .layer(DefaultBodyLimit::max(magnitude_serving::MAX_HTTP_BODY_BYTES))
 }
 
 async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {
@@ -2851,62 +2865,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_routes_require_the_owner_capability_but_health_does_not() {
+    async fn management_and_inference_routes_require_distinct_capabilities() {
         let service = test_app(
             AppState::new()
                 .with_model_controller(Arc::new(StubModelInstanceController))
-                .with_authorization("private-capability"),
+                .with_management_authorization("management-capability")
+                .with_inference_authorization("inference-capability"),
         );
-        let health = service
-            .clone()
-            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+        let health = service.clone().oneshot(Request::get("/health").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(health.status(), StatusCode::OK);
 
-        for (method, path) in [
-            ("GET", "/api/v1/instances"),
-            ("POST", "/api/v1/models/test-model/properties"),
-            ("POST", "/v1/chat/completions"),
+        for (method, path, token) in [
+            ("GET", "/api/v1/instances", "inference-capability"),
+            ("POST", "/api/v1/models/test-model/properties", "management-capability"),
+            ("POST", "/v1/chat/completions", "management-capability"),
+            ("GET", "/openapi.json", "inference-capability"),
+            ("GET", "/v1/models", "management-capability"),
         ] {
-            let denied = service
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(path)
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let denied = service.clone().oneshot(
+                Request::builder().method(method).uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty()).unwrap()
+            ).await.unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
         }
 
-        let allowed = service
-            .clone()
-            .oneshot(
-                Request::get("/api/v1/instances")
-                    .header("authorization", "Bearer private-capability")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(allowed.status(), StatusCode::OK);
+        for (method, path, token) in [
+            ("GET", "/api/v1/instances", "management-capability"),
+            ("GET", "/openapi.json", "management-capability"),
+            ("POST", "/api/v1/models/test-model/properties", "inference-capability"),
+            ("POST", "/v1/chat/completions", "inference-capability"),
+            ("GET", "/v1/models", "inference-capability"),
+        ] {
+            let allowed = service.clone().oneshot(
+                Request::builder().method(method).uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty()).unwrap()
+            ).await.unwrap();
+            assert_ne!(allowed.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+        }
 
-        // Protocol routes reach the model source once authorized.
-        let protocol = service
-            .oneshot(
-                Request::post("/api/v1/models/test-model/properties")
-                    .header("authorization", "Bearer private-capability")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"model":"test-model"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(protocol.status(), StatusCode::NOT_FOUND);
+        for path in ["/api/v1/instances", "/v1/models", "/v1/chat/completions"] {
+            for token in ["old-shared-capability", "wrong-capability"] {
+                let denied = service.clone().oneshot(
+                    Request::get(path).header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty()).unwrap()
+                ).await.unwrap();
+                assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{path} {token}");
+            }
+        }
+        let missing = service.oneshot(Request::get("/api/v1/instances").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
     }
 
     use magnitude_service_contracts::models::{

@@ -15,6 +15,7 @@ import { FSM } from "@magnitudedev/utils";
 import { writeFileAtomic } from "@magnitudedev/utils/atomic-file";
 import { openLogFile, type LogFile } from "@magnitudedev/utils/log-file";
 import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
 import { LocalModelsConfiguration } from "@magnitudedev/icn-protocol/schemas";
 import {
   Context,
@@ -325,7 +326,8 @@ export type IcnProcessLifecycleState = typeof IcnProcessLifecycleState.Type
 export interface IcnProcessService {
   readonly pid: number;
   readonly origin: URL;
-  readonly clientOptions: Parameters<typeof makeIcnApiClient>[0];
+  readonly managementClientOptions: Parameters<typeof makeIcnApiClient>[0];
+  readonly inferenceClientOptions: Parameters<typeof makeIcnApiClient>[0];
   readonly instanceId: string;
   readonly binary: ResolvedIcnBinary;
   readonly startup: IcnStartupRecord;
@@ -404,21 +406,35 @@ export const writeLocalModelsConfiguration = (storage: IcnStorageConfig) =>
   });
 
 /**
- * ICN's output is recorded, not shown: plain text, and a per-request line only on failure. ICN never
- * reads a token from its environment or a token file; ACN delivers the Hugging Face credential at
- * runtime.
+ * ICN's output is recorded, not shown. The owner injects separate management and inference
+ * capabilities through the child environment; Hugging Face credentials are delivered at runtime.
  */
 export const icnChildEnvironment = (
   binaryEnvironment: Readonly<Record<string, string>>,
-  authorization: string,
+  managementAuthorization: string,
+  inferenceAuthorization: string,
   inherited: Readonly<Record<string, string | undefined>> = globalThis.process.env,
-): Record<string, string> => ({
-  ...(inherited.RUST_LOG ? {} : { RUST_LOG: "info,tower_http=warn" }),
-  NO_COLOR: "1",
-  ...binaryEnvironment,
-  MAGNITUDE_ICN_AUTH_TOKEN: authorization,
-  HF_HUB_DISABLE_IMPLICIT_TOKEN: "1",
-});
+): Record<string, string> => {
+  if (!managementAuthorization || !inferenceAuthorization || managementAuthorization === inferenceAuthorization) {
+    throw new Error("ICN requires two distinct non-empty authorization capabilities");
+  }
+  const reserved = new Set([
+    "MAGNITUDE_ICN_AUTH_TOKEN",
+    "MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN",
+    "MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN",
+  ]);
+  const safeBinaryEnvironment = Object.fromEntries(
+    Object.entries(binaryEnvironment).filter(([key]) => !reserved.has(key)),
+  );
+  return {
+    ...(inherited.RUST_LOG ? {} : { RUST_LOG: "info,tower_http=warn" }),
+    NO_COLOR: "1",
+    ...safeBinaryEnvironment,
+    MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN: managementAuthorization,
+    MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN: inferenceAuthorization,
+    HF_HUB_DISABLE_IMPLICIT_TOKEN: "1",
+  };
+};
 
 const acquireIcn = (input: IcnLifecycleConfig) =>
   Effect.gen(function* () {
@@ -435,7 +451,8 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
     );
     yield* reporter.report({ _tag: "Starting" });
     const instanceId = yield* opaqueInstanceId;
-    const authorization = yield* opaqueInstanceId;
+    const managementAuthorization = randomBytes(32).toString("base64url");
+    const inferenceAuthorization = randomBytes(32).toString("base64url");
     const lifecycle = yield* SubscriptionRef.make<IcnProcessLifecycleState>(
       new IcnProcessStarting({}),
     );
@@ -445,7 +462,7 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
         const process = yield* children.spawn(new IcnChildLaunch({
           executable: installationNativePath(binary.path),
           arguments: renderIcnArguments(config, instanceId, binary.installation),
-          environment: icnChildEnvironment(binary.environment, authorization),
+          environment: icnChildEnvironment(binary.environment, managementAuthorization, inferenceAuthorization),
           gracefulShutdownTimeout: config.gracefulShutdownTimeout,
           forceShutdownTimeout: config.forceShutdownTimeout,
         }));
@@ -676,9 +693,13 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       process: IcnProcess.of({
         pid: Number(process.pid),
         origin,
-        clientOptions: {
+        managementClientOptions: {
           baseUrl: origin,
-          headers: { authorization: `Bearer ${authorization}` },
+          headers: { authorization: `Bearer ${managementAuthorization}` },
+        },
+        inferenceClientOptions: {
+          baseUrl: origin,
+          headers: { authorization: `Bearer ${inferenceAuthorization}` },
         },
         instanceId,
         binary,

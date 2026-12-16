@@ -100,10 +100,25 @@ describe("ICN managed launch", () => {
     expect(args).not.toContain("--context-size");
   });
 
-  it("never gives ICN a Hugging Face token through its environment", () => {
-    const environment = icnChildEnvironment({}, "secret", {})
+  it("injects independent management and inference capabilities and strips the legacy variable", () => {
+    const environment = icnChildEnvironment(
+      {
+        MAGNITUDE_ICN_AUTH_TOKEN: "stale-binary-token",
+        MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN: "stale-management-token",
+      },
+      "management-secret",
+      "inference-secret",
+      {
+        MAGNITUDE_ICN_AUTH_TOKEN: "stale-inherited-token",
+        MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN: "stale-inference-token",
+      },
+    )
+    expect(environment.MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN).toBe("management-secret")
+    expect(environment.MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN).toBe("inference-secret")
+    expect(environment).not.toHaveProperty("MAGNITUDE_ICN_AUTH_TOKEN")
     expect(environment.HF_HUB_DISABLE_IMPLICIT_TOKEN).toBe("1")
     expect(environment).not.toHaveProperty("HF_TOKEN")
+    expect(() => icnChildEnvironment({}, "same", "same", {})).toThrow()
   });
 
   it("writes the local-models snapshot named at spawn", async () => {

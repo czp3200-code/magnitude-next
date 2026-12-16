@@ -19,6 +19,6 @@ export const makeIcnClient = (): Layer.Layer<
     IcnClient,
     Effect.gen(function* () {
       const process = yield* IcnProcess
-      return yield* makeIcnApiClient(process.clientOptions)
+      return yield* makeIcnApiClient(process.managementClientOptions)
     }),
   )
