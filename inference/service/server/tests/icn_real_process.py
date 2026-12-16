@@ -231,6 +231,10 @@ def main() -> int:
                         f"readiness PID {startup.get('pid')} != child PID {child.pid}")
                 require(startup.get("instanceId") == "g03-real-process",
                         "readiness instance id mismatch")
+                require(startup.get("protocolVersion") == 1,
+                        "readiness protocol version mismatch")
+                require(startup.get("nativeBuild") == native_build,
+                        "readiness native build does not match the verified binary identity")
                 origin = startup.get("origin")
                 require(isinstance(origin, str) and origin.startswith("http://127.0.0.1:"),
                         f"readiness origin is not loopback: {origin!r}")
@@ -238,8 +242,13 @@ def main() -> int:
                 report["checks"].append("real process readiness, origin, instance ID and PID verified")
 
                 status, body = http(origin, "/health")
-                require(status == 200 and json.loads(body).get("ready") is True,
+                health = json.loads(body)
+                require(status == 200 and health.get("ready") is True,
                         f"health readiness failed: {status} {body!r}")
+                require(health.get("nativeBuild") == native_build,
+                        "health native build does not match the verified binary identity")
+                require(health.get("instanceId") == "g03-real-process",
+                        "health instance id mismatch")
                 status, management_body = http(origin, "/api/v1/hardware", MANAGEMENT)
                 require(status == 200, f"management capability rejected: {status} {management_body!r}")
                 status, inference_body = http(origin, "/v1/models", INFERENCE)
