@@ -375,11 +375,14 @@ def main() -> int:
                 )
 
                 mutable_roots = [root, model_store, cache_root, Path("/tmp/unauthorized")]
-                before_filesystem = filesystem_snapshot(mutable_roots)
-                before_databases = database_files(mutable_roots)
                 before_status, before_body = http(origin, management_route, MANAGEMENT)
                 require(before_status == 200, "cannot read management state before negative writes")
                 before = json.loads(before_body)
+                # Bracket only the rejected writes. Keep management GETs outside the
+                # filesystem window because the read-side controller may refresh its
+                # own observation/cache state independently of the rejected PUTs.
+                before_filesystem = filesystem_snapshot(mutable_roots)
+                before_databases = database_files(mutable_roots)
                 for label, token in (
                     ("missing", None), ("legacy", LEGACY), ("wrong", WRONG),
                     ("inference-cross-role", INFERENCE),
@@ -393,11 +396,11 @@ def main() -> int:
                         "responseSha256": hashlib.sha256(response_body).hexdigest()})
                     require(status == 401,
                             f"unauthorized management mutation {label} returned {status}: {response_body!r}")
+                after_filesystem = filesystem_snapshot(mutable_roots)
+                after_databases = database_files(mutable_roots)
                 after_status, after_body = http(origin, management_route, MANAGEMENT)
                 require(after_status == 200, "cannot read management state after negative writes")
                 after = json.loads(after_body)
-                after_filesystem = filesystem_snapshot(mutable_roots)
-                after_databases = database_files(mutable_roots)
                 filesystem_changes = filesystem_diff(before_filesystem, after_filesystem)
                 database_changed = before_databases != after_databases
                 report["sideEffectEvidence"] = {
