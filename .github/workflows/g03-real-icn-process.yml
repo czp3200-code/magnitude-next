@@ -91,7 +91,8 @@ jobs:
           runs_url="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=push&per_page=100"
           run_id=""
           run_status=""
-          for attempt in $(seq 1 30); do
+          # Phase A-2 may finish shortly after G-03; allow up to 15 minutes for its original logs.
+          for attempt in $(seq 1 90); do
             runs_json="$(curl --fail --silent --show-error \
               -H "Authorization: Bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" "$runs_url")"
