@@ -193,3 +193,61 @@
 只有当 MMP-01 至 MMP-04 的生产实现和端到端测试通过，才可以说系统支持“单机单用户、多模型并行推理”。只有 MMP-05 也完成，才可以进一步声称产品具备多 Agent 并行协作能力。
 
 **最终原则：单用户是身份边界，单机是部署边界；模型、任务和执行单元可以并行；共享状态有明确 owner，共享资源有统一协调，任何一个模型的故障都不能拖垮或污染其他模型。**
+
+## 4.2 MMP-01 实施拆解：Residency actor 多实例化
+
+源码核查显示，MMP-01 的核心改造边界是 `mod.rs` 的 actor，而不是 worker 进程协议：
+
+### 现有关键结构
+
+- `ModelResidency<D>` 目前只有一个 `state: ResidencyState<D::Resident>`、一个全局 `queue` 和一个 `idle: Option<ModelInstanceId>`。
+- `ResidencyCommand` 已经携带 `instance_id`；`ResidencyNotification` 的多数变更事件也携带 `instance_id`。这为多实例事件路由提供了基础。
+- `ResidencyLease`、`LeaseRelease`、`LoadCompletion`、`LoadGate`、worker retirement proof 都已按 instance ID 或单次 load sequence 关联，应优先保留其所有权模型。
+- `ModelInstancesSnapshot` 已经是 instances 集合；当前 snapshot 只因 actor 内部单状态机而最多发布一个非终态实例。
+- `EngineResidency` 的 `demand` 是一个跨加载/释放间隙持有的 `Arc<DeviceShare>`。它是 residency 对共享设备锁的生命周期占用，不是可以不经预算核算就无限复制的每模型配额。
+
+### 目标内部结构
+
+把当前单一状态替换为按稳定实例 ID 索引的状态集合，并保留显式的目标索引与排队策略：
+
+```rust
+struct ModelResidency<D: ModelResidencyDriver> {
+    controller: D,
+    instances: BTreeMap<ModelInstanceId, ResidencyState<D::Resident>>,
+    target_index: HashMap<ResidencyTargetKey, ModelInstanceId>,
+    queues: ...,
+    terminals: Vec<ModelInstance>,
+    revision: u64,
+    next_lease_token: u64,
+    ...
+}
+```
+
+以上是结构意图，不是可直接粘贴的完整代码；`ResidencyTargetKey` 必须复用当前 `target_matches` 的配置兼容语义，不能只用 model_id，否则同一模型的配置切换和 Auto drafter 稳定键会发生错误合并。
+
+### 必须逐一改造的方法
+
+| 当前方法/状态 | 多实例化要求 |
+|---|---|
+| `publish_idle` / `idle` | 按实例维护空闲状态；driver 的 `resident_idle` 不能只记一个“最后空闲实例” |
+| `publish_demand` / `demanded` | 从单状态判断改为集合级需求；仅所有 loading/ready/releasing/queued 需求结束时释放共享设备占用 |
+| `handle` / `notify` | 以 instance_id 路由 LoadWorkerStarted、LoadProgress、AllocationObserved、LeaseReleased、ReleaseFinished、WorkerFailed 等事件；未知/已退休实例的迟到 worker 仍必须被终止并证明退休 |
+| `acquire` / `reconcile_waiters` | 同目标请求合并到同一 Loading/Ready；不同目标不再通过替换当前 Ready 来互斥，但准入必须受全局资源预算控制 |
+| `lease_exact` / `stop` | 只操作目标实例；停止 A 不得更改 B 的 leases、worker 或 DeviceHold |
+| `release_idle_model` / `release_packages` | 对所有匹配实例分别判定；包删除前必须确认没有匹配实例仍在加载、服务或退休未证明 |
+| `load_finished` / `release_finished` / `worker_failed` | 只完成对应实例状态；退休失败实例继续保留资源所有权，不能因另一实例状态变化被覆盖 |
+| `idle_expired` / `start_next_queued` | 按实例定时和全局准入策略推进；不能因某个实例进入 Releasing 就错误阻塞或提前启动其他实例 |
+| `snapshot` / `publish_current` | 发布所有非终态实例及必要终态记录；revision 单调递增，任何实例状态变化都产生 invalidation |
+| `shutdown` | 对每个实例执行独立关闭；未证明退出的 worker 与 DeviceHold 必须继续被保留/隔离 |
+
+### 安全实施顺序
+
+1. 先补多实例 actor 的纯状态测试：两个不同 ID 的 Loading/Ready/Releasing 同时存在，事件只命中对应 ID；暂不放宽实际设备准入。
+2. 将 actor 数据结构和命令路由改为多实例集合，先保留有界、保守的 admission policy，确保在资源协调未完成前不会超发 worker。
+3. 将 package removal、idle release、shutdown 和 snapshot 改成集合语义，重点验证退休失败的实例不能被 map 删除或覆盖。
+4. 再与 MMP-02 联合放开两个实例同时驻留；在资源预算证明完成前，不把“map 里能存两个状态”宣传为“两个模型已能安全同时加载”。
+5. 最后补真实双模型 worker/HTTP 推理测试和 A/B 故障隔离测试。
+
+### 当前实施环境限制
+
+本轮通过 GitHub 文件接口完成了源码审查和架构文档提交，但当前执行环境没有仓库 checkout、Rust 工具链或本地测试运行器。不能据此声称已修改并验证生产 Rust 代码。生产改动应在可运行 checkout 中完成并通过准确 SHA 的编译、单测、Clippy 和 CI；本限制不能用源码浏览或文档提交替代。
