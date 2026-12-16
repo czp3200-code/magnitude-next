@@ -366,11 +366,31 @@ def main() -> int:
                         "health native build does not match the verified binary identity")
                 require(health.get("instanceId") == "g03-real-process",
                         "health instance id mismatch")
-                status, management_body = http(origin, "/api/v1/hardware", MANAGEMENT)
-                require(status == 200, f"management capability rejected: {status} {management_body!r}")
-                status, inference_body = http(origin, "/v1/models", INFERENCE)
-                require(status == 200, f"inference capability rejected: {status} {inference_body!r}")
-                report["checks"].append("management and inference capabilities accepted on their own routes")
+                management_status, management_body = http(origin, "/api/v1/hardware", MANAGEMENT)
+                require(management_status == 200, f"management capability rejected: {management_status} {management_body!r}")
+                inference_status, inference_body = http(origin, "/v1/models", INFERENCE)
+                require(inference_status == 200, f"inference capability rejected: {inference_status} {inference_body!r}")
+                report["successfulHttpCredentialMatrix"] = [
+                    {
+                        "case": "valid-management",
+                        "role": "management",
+                        "method": "GET",
+                        "path": "/api/v1/hardware",
+                        "status": management_status,
+                        "responseBytes": len(management_body),
+                        "responseSha256": hashlib.sha256(management_body).hexdigest(),
+                    },
+                    {
+                        "case": "valid-inference",
+                        "role": "inference",
+                        "method": "GET",
+                        "path": "/v1/models",
+                        "status": 200,
+                        "responseBytes": len(inference_body),
+                        "responseSha256": hashlib.sha256(inference_body).hexdigest(),
+                    },
+                ]
+                report["checks"].append("management and inference capabilities accepted on their own routes with per-request response evidence")
 
                 management_route = "/api/v1/model-store"
                 inference_route = "/v1/models"
