@@ -97,6 +97,32 @@ def filesystem_diff(before: dict[str, Any], after: dict[str, Any]) -> list[dict[
     return changes
 
 
+def wait_for_stable_filesystem(
+    paths: list[Path], timeout: float = 60.0, interval: float = 0.5,
+    stable_samples: int = 6,
+) -> tuple[dict[str, Any], float, int]:
+    """Wait for startup-owned cache/index writers to quiesce before side-effect checks."""
+    started = time.monotonic()
+    previous: dict[str, Any] | None = None
+    stable = 0
+    samples = 0
+    while time.monotonic() - started <= timeout:
+        current = filesystem_snapshot(paths)
+        samples += 1
+        if current == previous:
+            stable += 1
+            if stable >= stable_samples:
+                return current, time.monotonic() - started, samples
+        else:
+            stable = 0
+        previous = current
+        time.sleep(interval)
+    raise AssertionError(
+        "startup-owned filesystem activity did not quiesce before rejected-write check "
+        f"within {timeout:.1f}s after {samples} snapshots"
+    )
+
+
 def database_files(paths: list[Path]) -> list[dict[str, str]]:
     found = []
     for root in paths:
@@ -381,8 +407,15 @@ def main() -> int:
                 # Bracket only the rejected writes. Keep management GETs outside the
                 # filesystem window because the read-side controller may refresh its
                 # own observation/cache state independently of the rejected PUTs.
-                before_filesystem = filesystem_snapshot(mutable_roots)
+                before_filesystem, quiescence_seconds, quiescence_samples = (
+                    wait_for_stable_filesystem(mutable_roots)
+                )
                 before_databases = database_files(mutable_roots)
+                report["sideEffectEvidence"] = {
+                    "startupFilesystemQuiesced": True,
+                    "quiescenceSeconds": round(quiescence_seconds, 3),
+                    "quiescenceSamples": quiescence_samples,
+                }
                 for label, token in (
                     ("missing", None), ("legacy", LEGACY), ("wrong", WRONG),
                     ("inference-cross-role", INFERENCE),
