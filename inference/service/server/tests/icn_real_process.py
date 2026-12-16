@@ -454,13 +454,20 @@ def main() -> int:
                         + json.dumps(filesystem_changes[:20], sort_keys=True))
                 require(not database_changed, "rejected writes changed database files")
                 report["sideEffectEvidence"] = {
+                    "startupFilesystemQuiesced": True,
+                    "quiescenceSeconds": round(quiescence_seconds, 3),
+                    "quiescenceSamples": quiescence_samples,
                     "apiBeforeSha256": hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest(),
                     "apiAfterSha256": hashlib.sha256(json.dumps(after, sort_keys=True).encode()).hexdigest(),
                     "filesystemBeforeSha256": hashlib.sha256(json.dumps(before_filesystem, sort_keys=True).encode()).hexdigest(),
                     "filesystemAfterSha256": hashlib.sha256(json.dumps(after_filesystem, sort_keys=True).encode()).hexdigest(),
                     "databaseFilesBefore": before_databases, "databaseFilesAfter": after_databases,
                     "databaseFilesPresent": len(before_databases),
-                    "filesystemEntries": len(before_filesystem), "unchanged": True}
+                    "filesystemEntries": len(before_filesystem),
+                    "filesystemChanges": filesystem_changes[:100],
+                    "filesystemChangeCount": len(filesystem_changes),
+                    "databaseFilesUnchanged": not database_changed,
+                    "unchanged": before == after and not filesystem_changes and not database_changed}
                 report["checks"].append(
                     "rejected writes left API, database, installation, model-store and cache state unchanged"
                 )
