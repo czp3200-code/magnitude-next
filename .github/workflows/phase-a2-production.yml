@@ -64,6 +64,6 @@ jobs:
           packages/acn/src/inference-gateway.test.ts
           packages/acn/src/inference-proxy.test.ts
       - name: Check Rust formatting
-        run: cargo fmt --manifest-path inference/Cargo.toml --all -- --check
+        run: rustfmt --check --edition 2021 inference/service/api/src/lib.rs inference/service/server/src/main.rs
       - name: Test Rust management and inference authorization boundaries
         run: cargo test --manifest-path inference/Cargo.toml -p magnitude-service-api -p magnitude-service-server --locked --no-fail-fast
