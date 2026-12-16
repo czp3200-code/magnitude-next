@@ -37,9 +37,22 @@ jobs:
       - name: Check patch whitespace
         run: git diff --check d55e0b301857fac8f44dfac7db367a4d32c02b81...HEAD
       - name: Compile production crates
-        run: cargo check --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --locked
+        run: |
+          set -o pipefail
+          mkdir -p artifacts/phase-a2
+          cargo check --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --locked 2>&1 | tee artifacts/phase-a2/rust-check.log
       - name: Run production crate tests
-        run: cargo test --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --locked --no-fail-fast
+        run: |
+          set -o pipefail
+          cargo test --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --locked --no-fail-fast 2>&1 | tee artifacts/phase-a2/rust-tests.log
+      - name: Upload Phase A-2 production validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase-a2-production-evidence-${{ github.run_id }}-rust
+          path: artifacts/phase-a2/
+          if-no-files-found: warn
+          retention-days: 90
 
   g03-dual-capability:
     runs-on: ubuntu-latest
@@ -63,26 +76,33 @@ jobs:
         with:
           bun-version: "1.4.2"
       - name: Install workspace dependencies
-        run: bun install --frozen-lockfile --ignore-scripts
+        run: |
+          set -o pipefail
+          mkdir -p artifacts/phase-a2
+          bun install --frozen-lockfile --ignore-scripts 2>&1 | tee artifacts/phase-a2/bun-install.log
       - name: Generate committed version and RPC identity modules
-        run: bun run packages/version/scripts/generate-version.ts
+        run: |
+          set -o pipefail
+          bun run packages/version/scripts/generate-version.ts 2>&1 | tee artifacts/phase-a2/version-generation.log
       - name: Typecheck ICN and ACN credential consumers
         run: |
-          bun run --cwd packages/icn typecheck
-          bun run --cwd packages/acn typecheck
+          set -o pipefail
+          bun run --cwd packages/icn typecheck 2>&1 | tee artifacts/phase-a2/icn-typecheck.log
+          bun run --cwd packages/acn typecheck 2>&1 | tee artifacts/phase-a2/acn-typecheck.log
       - name: Test ICN credential generation and ACN authorization routing
-        run: >-
-          bunx --bun vitest run
-          packages/icn/src/lifecycle/lifecycle.test.ts
-          packages/acn/src/inference-gateway.test.ts
-          packages/acn/src/inference-proxy.test.ts
+        run: |
+          set -o pipefail
+          bunx --bun vitest run packages/icn/src/lifecycle/lifecycle.test.ts packages/acn/src/inference-gateway.test.ts packages/acn/src/inference-proxy.test.ts 2>&1 | tee artifacts/phase-a2/typescript-tests.log
       - name: Test only the Rust authorization and startup credential gates
         run: |
-          cargo test --manifest-path inference/Cargo.toml \
-            -p magnitude-service-api \
-            management_and_inference_routes_require_distinct_capabilities \
-            --locked -- --nocapture
-          cargo test --manifest-path inference/Cargo.toml \
-            -p magnitude-service-server --bin magnitude-inference \
-            rejects_missing_or_reused_authorization_capabilities \
-            --locked -- --nocapture
+          set -o pipefail
+          cargo test --manifest-path inference/Cargo.toml -p magnitude-service-api management_and_inference_routes_require_distinct_capabilities --locked -- --nocapture 2>&1 | tee artifacts/phase-a2/rust-management-auth-test.log
+          cargo test --manifest-path inference/Cargo.toml -p magnitude-service-server --bin magnitude-inference rejects_missing_or_reused_authorization_capabilities --locked -- --nocapture 2>&1 | tee artifacts/phase-a2/rust-startup-auth-test.log
+      - name: Upload G-03 dual-capability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase-a2-production-evidence-${{ github.run_id }}-dual-capability
+          path: artifacts/phase-a2/
+          if-no-files-found: warn
+          retention-days: 90
