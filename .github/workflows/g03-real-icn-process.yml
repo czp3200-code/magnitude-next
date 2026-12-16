@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: g03-real-icn-${{ github.ref }}
+  group: g03-real-icn-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
