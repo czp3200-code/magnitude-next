@@ -103,7 +103,7 @@ jobs:
             sleep 10
           done
           if [[ -z "$run_id" || "$run_status" != "completed" ]]; then
-            printf '{"headSha":"%s","runId":"%s","status":"%s","logsCollected":false}\\n' \
+            printf '{"headSha":"%s","runId":"%s","status":"%s","logsCollected":false}\n' \
               "$GITHUB_SHA" "$run_id" "$run_status" \
               > artifacts/g03-real-process/run-49/collection-status.json
             echo "Matching Run 49 did not reach completion in the collection window; preserving status without substituting another run."
@@ -114,8 +114,8 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$run_id/logs" \
             -o artifacts/g03-real-process/run-49/run-49-original-logs.zip
-          printf '%s\\n' "$run_id" > artifacts/g03-real-process/run-49/run-id.txt
-          printf '%s\\n' "$GITHUB_SHA" > artifacts/g03-real-process/run-49/head-sha.txt
+          printf '%s\n' "$run_id" > artifacts/g03-real-process/run-49/run-id.txt
+          printf '%s\n' "$GITHUB_SHA" > artifacts/g03-real-process/run-49/head-sha.txt
       - name: Preserve source and binary integrity evidence
         if: always()
         run: |
