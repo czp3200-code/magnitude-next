@@ -62,29 +62,40 @@ def sha256_file(path: Path) -> str:
 
 
 def filesystem_snapshot(paths: list[Path]) -> dict[str, Any]:
-    snapshot: dict[str, Any] = {}
-    for root in paths:
-        if not root.exists() and not root.is_symlink():
-            snapshot[str(root)] = {"missing": True}
-            continue
-        candidates = [root]
-        if root.is_dir() and not root.is_symlink():
-            candidates.extend(sorted(root.rglob("*")))
-        for path in candidates:
-            relative = "." if path == root else str(path.relative_to(root))
-            key = f"{root}:{relative}"
-            info = path.lstat()
-            entry: dict[str, Any] = {"mode": info.st_mode, "size": info.st_size}
-            if path.is_symlink():
-                entry.update(type="symlink", target=os.readlink(path))
-            elif path.is_dir():
-                entry["type"] = "directory"
-            elif path.is_file():
-                entry.update(type="file", sha256=sha256_file(path))
-            else:
-                entry["type"] = "other"
-            snapshot[key] = entry
-    return snapshot
+    # Recursive enumeration and lstat/hash are not an atomic filesystem operation.
+    # Cache writers may rename/unlink a temporary file between rglob() and lstat().
+    # Retry the complete traversal on that narrow ENOENT race; do not ignore entries,
+    # filter temporary files, or weaken the before/after equality assertion.
+    for attempt in range(8):
+        snapshot: dict[str, Any] = {}
+        try:
+            for root in paths:
+                if not root.exists() and not root.is_symlink():
+                    snapshot[str(root)] = {"missing": True}
+                    continue
+                candidates = [root]
+                if root.is_dir() and not root.is_symlink():
+                    candidates.extend(sorted(root.rglob("*")))
+                for path in candidates:
+                    relative = "." if path == root else str(path.relative_to(root))
+                    key = f"{root}:{relative}"
+                    info = path.lstat()
+                    entry: dict[str, Any] = {"mode": info.st_mode, "size": info.st_size}
+                    if path.is_symlink():
+                        entry.update(type="symlink", target=os.readlink(path))
+                    elif path.is_dir():
+                        entry["type"] = "directory"
+                    elif path.is_file():
+                        entry.update(type="file", sha256=sha256_file(path))
+                    else:
+                        entry["type"] = "other"
+                    snapshot[key] = entry
+            return snapshot
+        except FileNotFoundError:
+            if attempt == 7:
+                raise
+            time.sleep(0.025 * (attempt + 1))
+    raise AssertionError("unreachable filesystem snapshot retry state")
 
 
 def filesystem_diff(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
