@@ -614,7 +614,7 @@ const acquireIcn = (input: IcnLifecycleConfig) =>
       });
     const client = yield* makeIcnApiClient({
       baseUrl: origin,
-      headers: { authorization: `Bearer ${authorization}` },
+      headers: { authorization: `Bearer ${managementAuthorization}` },
     });
     const healthResult = yield* client.system.health({}).pipe(
       Effect.retry({
