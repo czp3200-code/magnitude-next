@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: g03-real-icn-${{ github.run_id }}
@@ -80,6 +81,20 @@ jobs:
             --planner-bundle "$RUNNER_TEMP/model-planner-inputs.bundle" \
             --report artifacts/g03-real-process/acceptance-report.json
 
+      - name: Collect Run 49 original Actions logs into the unified evidence bundle
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/g03-real-process/run-49
+          curl --fail --silent --show-error --location \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/49701923947/logs" \
+            -o artifacts/g03-real-process/run-49/run-49-original-logs.zip
+          printf '%s\n' "49701923947" > artifacts/g03-real-process/run-49/run-id.txt
+          printf '%s\n' "692d406fafb3c4f1e1ee9d48503eac7ea2d58fee" > artifacts/g03-real-process/run-49/head-sha.txt
       - name: Preserve source and binary integrity evidence
         if: always()
         run: |
