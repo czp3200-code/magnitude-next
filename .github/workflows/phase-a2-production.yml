@@ -51,6 +51,8 @@ jobs:
           bun-version: "1.4.2"
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile --ignore-scripts
+      - name: Generate committed version and RPC identity modules
+        run: bun run packages/version/scripts/generate-version.ts
       - name: Test ICN credential generation and ACN authorization routing
         run: >-
           bunx --bun vitest run
