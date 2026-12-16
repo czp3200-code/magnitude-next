@@ -51,7 +51,10 @@ jobs:
           cargo test --manifest-path inference/Cargo.toml \
             -p magnitude-service-api \
             management_and_inference_routes_require_distinct_capabilities \
-            -- --exact --nocapture
+            -- --nocapture
+
+      - name: Validate acceptance harness syntax
+        run: python3 -m py_compile inference/service/server/tests/icn_real_process.py
 
       - name: Build verified model planner installation bundle
         run: |
