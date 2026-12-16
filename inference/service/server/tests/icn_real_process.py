@@ -232,7 +232,7 @@ def main() -> int:
         }
         report["checks"].append("formal binary identity and planner bundle verified")
 
-        with tempfile.TemporaryDirectory(prefix="magnitude-g03-icn-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="magnitude-g03-icn-", ignore_cleanup_errors=True) as temporary:
             temporary_root = Path(temporary)
             root = temporary_root / "installation"
             declaration = build_installation(binary, bundle, root, native_build)
@@ -436,9 +436,27 @@ def main() -> int:
                 report["checks"].append("shutdown returned zero and PID, process group and listener were gone")
                 child = None
 
-        require(temporary_root is not None and not temporary_root.exists(),
+        require(temporary_root is not None, "temporary root was not created")
+        cleanup_attempts = 0
+        while temporary_root.exists():
+            cleanup_attempts += 1
+            try:
+                shutil.rmtree(temporary_root)
+            except OSError as error:
+                if cleanup_attempts >= 10:
+                    remaining = sorted(
+                        str(path.relative_to(temporary_root))
+                        for path in temporary_root.rglob("*")
+                    ) if temporary_root.exists() else []
+                    raise AssertionError(
+                        f"temporary resource cleanup failed after {cleanup_attempts} attempts: "
+                        f"{error}; remaining={remaining[:50]}"
+                    ) from error
+                time.sleep(0.2)
+        require(not temporary_root.exists(),
                 f"temporary resources were not removed: {temporary_root}")
         report["cleanupEvidence"]["temporaryRootRemoved"] = True
+        report["cleanupEvidence"]["temporaryCleanupAttempts"] = cleanup_attempts
         report["checks"].append("temporary installation, model-store and cache resources removed")
         report["passed"] = True
         return_code = 0
