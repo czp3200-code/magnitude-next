@@ -80,6 +80,20 @@
 - **当前未证明/未实现**：两个不同模型实例同时驻留并独立接受推理、跨模型资源公平协调、产品路径上的多 Agent 并行编排。
 - README 中“built for concurrent agents”或 scheduler 中多请求能力，不能单独作为“多模型同时驻留”的验收证据。
 
+## 4.1 MMP-01 源码级核查补充
+
+对 `inference/service/server/src/residency/mod.rs` 的逐段核查进一步确认：当前不是“已有多模型并发驻留，只缺文档”。
+
+- 文件开头将其明确描述为 **singleton residency actor**。
+- `ResidencyState`（约第 306 行）只有一个状态值：`Vacant / Loading / Ready / Releasing`；actor 持有一个 `state` 字段，而不是按 instance ID 索引的状态集合。
+- `acquire`（约第 1017 行）遇到不同目标时会将 waiter 放入队列；当前 Ready 实例不会与新模型并列保留。
+- `start_loading`（约第 1195 行）把单一 actor 状态切换为 `Loading`。
+- `start_next_queued`（约第 1854 行）只有在当前状态为 `Vacant` 时才启动下一个加载；这形成了明确的单实例替换链。
+- `snapshot`（约第 1928 行）只从当前单一状态产生一个 current instance，再与 terminals 合并；它不是多个活跃 Ready 实例的集合。
+- 现有测试中，先 acquire `model-a` 再 acquire `model-b` 的用例验证的是 replacement 期间的 device demand 连续性，不是 A/B 同时驻留。
+
+因此 MMP-01 的实际改造不是简单增加一个并发计数器：必须将 actor 内部的单状态机改成多实例生命周期集合，同时保留每个实例的退休证明、租约、加载合并、替换/停止和失败隔离语义。应先明确状态所有权与命令路由，再改动 API/快照和调用方。
+
 ## 5. 目标结构
 
 ```text
