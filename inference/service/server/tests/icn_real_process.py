@@ -87,6 +87,16 @@ def filesystem_snapshot(paths: list[Path]) -> dict[str, Any]:
     return snapshot
 
 
+def filesystem_diff(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
+    changes = []
+    for key in sorted(set(before) | set(after)):
+        old = before.get(key)
+        new = after.get(key)
+        if old != new:
+            changes.append({"path": key, "before": old, "after": new})
+    return changes
+
+
 def database_files(paths: list[Path]) -> list[dict[str, str]]:
     found = []
     for root in paths:
@@ -388,11 +398,25 @@ def main() -> int:
                 after = json.loads(after_body)
                 after_filesystem = filesystem_snapshot(mutable_roots)
                 after_databases = database_files(mutable_roots)
+                filesystem_changes = filesystem_diff(before_filesystem, after_filesystem)
+                database_changed = before_databases != after_databases
+                report["sideEffectEvidence"] = {
+                    "apiBeforeSha256": hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest(),
+                    "apiAfterSha256": hashlib.sha256(json.dumps(after, sort_keys=True).encode()).hexdigest(),
+                    "filesystemBeforeSha256": hashlib.sha256(json.dumps(before_filesystem, sort_keys=True).encode()).hexdigest(),
+                    "filesystemAfterSha256": hashlib.sha256(json.dumps(after_filesystem, sort_keys=True).encode()).hexdigest(),
+                    "databaseFilesBefore": before_databases, "databaseFilesAfter": after_databases,
+                    "databaseFilesPresent": len(before_databases),
+                    "filesystemEntries": len(before_filesystem),
+                    "filesystemChanges": filesystem_changes[:100],
+                    "filesystemChangeCount": len(filesystem_changes),
+                    "databaseFilesUnchanged": not database_changed,
+                    "unchanged": before == after and not filesystem_changes and not database_changed}
                 require(before == after, "rejected writes changed management API state")
-                require(before_filesystem == after_filesystem,
-                        "rejected writes changed installation/model-store/cache filesystem state")
-                require(before_databases == after_databases,
-                        "rejected writes changed database files")
+                require(not filesystem_changes,
+                        "rejected writes changed installation/model-store/cache filesystem state: "
+                        + json.dumps(filesystem_changes[:20], sort_keys=True))
+                require(not database_changed, "rejected writes changed database files")
                 report["sideEffectEvidence"] = {
                     "apiBeforeSha256": hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest(),
                     "apiAfterSha256": hashlib.sha256(json.dumps(after, sort_keys=True).encode()).hexdigest(),
