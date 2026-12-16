@@ -2881,7 +2881,9 @@ mod tests {
 
         for (method, path, token) in [
             ("GET", "/api/v1/instances", "inference-capability"),
+            ("POST", "/api/v1/models/test-model/load-plan", "inference-capability"),
             ("POST", "/api/v1/models/test-model/properties", "management-capability"),
+            ("POST", "/api/v1/chat/templates/apply", "management-capability"),
             ("POST", "/v1/chat/completions", "management-capability"),
             ("GET", "/openapi.json", "inference-capability"),
             ("GET", "/v1/models", "management-capability"),
@@ -2903,8 +2905,10 @@ mod tests {
 
         for (method, path, token) in [
             ("GET", "/api/v1/instances", "management-capability"),
+            ("POST", "/api/v1/models/test-model/load-plan", "management-capability"),
             ("GET", "/openapi.json", "management-capability"),
             ("POST", "/api/v1/models/test-model/properties", "inference-capability"),
+            ("POST", "/api/v1/chat/templates/apply", "inference-capability"),
             ("POST", "/v1/chat/completions", "inference-capability"),
             ("GET", "/v1/models", "inference-capability"),
         ] {
