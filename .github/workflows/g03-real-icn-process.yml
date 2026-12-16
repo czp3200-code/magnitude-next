@@ -81,20 +81,41 @@ jobs:
             --planner-bundle "$RUNNER_TEMP/model-planner-inputs.bundle" \
             --report artifacts/g03-real-process/acceptance-report.json
 
-      - name: Collect Run 49 original Actions logs into the unified evidence bundle
+      - name: Collect matching Run 49 original Actions logs into the unified evidence bundle
         if: always()
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p artifacts/g03-real-process/run-49
+          runs_url="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&event=push&per_page=100"
+          run_id=""
+          run_status=""
+          for attempt in $(seq 1 30); do
+            runs_json="$(curl --fail --silent --show-error \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" "$runs_url")"
+            run_id="$(jq -r --arg sha "$GITHUB_SHA" '[.workflow_runs[] | select(.name == "Phase A-2 production Rust validation" and .head_sha == $sha)] | sort_by(.run_number) | last | .id // empty' <<< "$runs_json")"
+            run_status="$(jq -r --arg sha "$GITHUB_SHA" '[.workflow_runs[] | select(.name == "Phase A-2 production Rust validation" and .head_sha == $sha)] | sort_by(.run_number) | last | .status // empty' <<< "$runs_json")"
+            if [[ -n "$run_id" && "$run_status" == "completed" ]]; then
+              break
+            fi
+            sleep 10
+          done
+          if [[ -z "$run_id" || "$run_status" != "completed" ]]; then
+            printf '{"headSha":"%s","runId":"%s","status":"%s","logsCollected":false}\\n' \
+              "$GITHUB_SHA" "$run_id" "$run_status" \
+              > artifacts/g03-real-process/run-49/collection-status.json
+            echo "Matching Run 49 did not reach completion in the collection window; preserving status without substituting another run."
+            exit 0
+          fi
           curl --fail --silent --show-error --location \
             -H "Authorization: Bearer $GITHUB_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/49701923947/logs" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$run_id/logs" \
             -o artifacts/g03-real-process/run-49/run-49-original-logs.zip
-          printf '%s\n' "49701923947" > artifacts/g03-real-process/run-49/run-id.txt
-          printf '%s\n' "692d406fafb3c4f1e1ee9d48503eac7ea2d58fee" > artifacts/g03-real-process/run-49/head-sha.txt
+          printf '%s\\n' "$run_id" > artifacts/g03-real-process/run-49/run-id.txt
+          printf '%s\\n' "$GITHUB_SHA" > artifacts/g03-real-process/run-49/head-sha.txt
       - name: Preserve source and binary integrity evidence
         if: always()
         run: |
