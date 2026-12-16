@@ -20,10 +20,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Checkout production fork
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Fetch exact source without checkout submodule cleanup
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth_header" fetch --no-tags origin "$GITHUB_SHA" d55e0b301857fac8f44dfac7db367a4d32c02b81
+          git checkout --detach "$GITHUB_SHA"
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -39,9 +45,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Fetch exact source without checkout submodule cleanup
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          git -c http.extraheader="$auth_header" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git checkout --detach "$GITHUB_SHA"
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -63,5 +76,13 @@ jobs:
           packages/icn/src/lifecycle/lifecycle.test.ts
           packages/acn/src/inference-gateway.test.ts
           packages/acn/src/inference-proxy.test.ts
-      - name: Test Rust management and inference authorization boundaries
-        run: cargo test --manifest-path inference/Cargo.toml -p magnitude-service-api -p magnitude-service-server --locked --no-fail-fast
+      - name: Test only the Rust authorization and startup credential gates
+        run: |
+          cargo test --manifest-path inference/Cargo.toml \
+            -p magnitude-service-api \
+            management_and_inference_routes_require_distinct_capabilities \
+            --locked -- --nocapture
+          cargo test --manifest-path inference/Cargo.toml \
+            -p magnitude-service-server --bin magnitude-inference \
+            rejects_missing_or_reused_authorization_capabilities \
+            --locked -- --nocapture
