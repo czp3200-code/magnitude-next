@@ -364,7 +364,7 @@ def main() -> int:
                     "missing, legacy, wrong and cross-role HTTP credentials rejected"
                 )
 
-                mutable_roots = [root, model_store, cache_root]
+                mutable_roots = [root, model_store, cache_root, Path("/tmp/unauthorized")]
                 before_filesystem = filesystem_snapshot(mutable_roots)
                 before_databases = database_files(mutable_roots)
                 before_status, before_body = http(origin, management_route, MANAGEMENT)
