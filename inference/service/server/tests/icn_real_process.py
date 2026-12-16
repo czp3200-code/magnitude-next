@@ -106,7 +106,18 @@ def expect_startup_rejection(binary: Path, declaration: Path,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, env=env,
     )
-    stdout, stderr = process.communicate(timeout=30)
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=10)
+        raise AssertionError("invalid startup did not terminate within 30s")
+    # Keep stdin open until the startup failure exits. EOF is a parent-loss signal and
+    # intentionally kills a managed ICN process; it is not a graceful-shutdown command.
+    if process.stdin is not None:
+        process.stdin.close()
+    stdout = process.stdout.read() if process.stdout is not None else ""
+    stderr = process.stderr.read() if process.stderr is not None else ""
     require(process.returncode != 0, "invalid startup credentials/installation unexpectedly succeeded")
     require(READY_PREFIX not in stdout, "invalid startup emitted a readiness record")
     require(expected in stderr, f"startup rejection did not explain {expected!r}: {stderr[-4000:]}")
@@ -212,7 +223,7 @@ def main() -> int:
                      "--cache-root", str(cache_root),
                      "--exit-on-stdin-eof", "--installation", str(declaration)],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_file,
-                    text=True, bufsize=1, env=env,
+                    text=True, bufsize=1, env=env, start_new_session=True,
                 )
                 startup = wait_for_ready(child, stderr_path)
                 require(startup.get("type") == "icn_ready", "unexpected readiness record type")
@@ -279,12 +290,16 @@ def main() -> int:
                 report["checks"].append("service remained alive throughout HTTP checks")
 
                 require(child.stdin is not None, "child stdin is unavailable")
+                # A clean shutdown is an explicit parent protocol command. Closing stdin
+                # means parent loss and must terminate the process group with exit 91.
+                child.stdin.write(json.dumps({"type": "shutdown"}) + "\\n")
+                child.stdin.flush()
+                exit_code = child.wait(timeout=45)
+                require(exit_code == 0, f"ICN graceful shutdown command returned {exit_code}")
                 child.stdin.close()
                 child.stdin = None
-                exit_code = child.wait(timeout=45)
-                require(exit_code == 0, f"ICN graceful stdin-EOF shutdown returned {exit_code}")
                 report["normalExitCode"] = exit_code
-                report["checks"].append("stdin EOF triggered normal graceful process exit")
+                report["checks"].append("explicit parent shutdown command triggered graceful process exit")
                 child = None
 
         report["passed"] = True
