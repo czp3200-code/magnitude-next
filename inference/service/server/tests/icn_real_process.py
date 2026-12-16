@@ -104,7 +104,7 @@ def expect_startup_rejection(binary: Path, declaration: Path,
          "--instance-id", "g03-negative-startup",
          "--exit-on-stdin-eof", "--installation", str(declaration)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, env=env,
+        text=True, env=env, start_new_session=True,
     )
     try:
         process.wait(timeout=30)
