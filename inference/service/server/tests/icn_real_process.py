@@ -385,7 +385,7 @@ def main() -> int:
                         "role": "inference",
                         "method": "GET",
                         "path": "/v1/models",
-                        "status": 200,
+                        "status": inference_status,
                         "responseBytes": len(inference_body),
                         "responseSha256": hashlib.sha256(inference_body).hexdigest(),
                     },
