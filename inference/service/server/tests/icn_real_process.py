@@ -7,9 +7,11 @@ GitHub Actions Linux runner without adding another test framework.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import select
+import socket
 import shutil
 import subprocess
 import sys
@@ -49,6 +51,70 @@ def http(origin: str, path: str, token: str | None = None,
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def filesystem_snapshot(paths: list[Path]) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {}
+    for root in paths:
+        if not root.exists() and not root.is_symlink():
+            snapshot[str(root)] = {"missing": True}
+            continue
+        candidates = [root]
+        if root.is_dir() and not root.is_symlink():
+            candidates.extend(sorted(root.rglob("*")))
+        for path in candidates:
+            relative = "." if path == root else str(path.relative_to(root))
+            key = f"{root}:{relative}"
+            info = path.lstat()
+            entry: dict[str, Any] = {"mode": info.st_mode, "size": info.st_size}
+            if path.is_symlink():
+                entry.update(type="symlink", target=os.readlink(path))
+            elif path.is_dir():
+                entry["type"] = "directory"
+            elif path.is_file():
+                entry.update(type="file", sha256=sha256_file(path))
+            else:
+                entry["type"] = "other"
+            snapshot[key] = entry
+    return snapshot
+
+
+def database_files(paths: list[Path]) -> list[dict[str, str]]:
+    found = []
+    for root in paths:
+        if root.is_dir():
+            for path in sorted(root.rglob("*")):
+                if path.is_file() and path.suffix.lower() in {".db", ".sqlite", ".sqlite3"}:
+                    found.append({"path": str(path), "sha256": sha256_file(path)})
+    return found
+
+
+def port_is_closed(origin: str) -> bool:
+    from urllib.parse import urlparse
+    parsed = urlparse(origin)
+    require(parsed.hostname is not None and parsed.port is not None,
+            f"invalid readiness origin: {origin!r}")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1)
+        return probe.connect_ex((parsed.hostname, parsed.port)) != 0
+
+
+def process_group_is_gone(pid: int) -> bool:
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
 
 
 def build_installation(binary: Path, bundle: Path, root: Path,
@@ -131,6 +197,7 @@ def main() -> int:
     parser.add_argument("--report", required=True, type=Path)
     args = parser.parse_args()
 
+    temporary_root: Path | None = None
     report: dict[str, Any] = {
         "schemaVersion": 1,
         "test": "G-03 real ICN process acceptance",
@@ -157,12 +224,26 @@ def main() -> int:
         require(isinstance(native_build, str) and native_build.strip(),
                 "binary version identity has no native_build")
         report["nativeBuild"] = native_build
+        report["binaryIntegrity"] = {
+            "sourcePath": str(binary), "sourceSha256": sha256_file(binary),
+            "sourceSize": binary.stat().st_size,
+            "plannerBundleSha256": sha256_file(bundle),
+            "plannerBundleSize": bundle.stat().st_size,
+        }
         report["checks"].append("formal binary identity and planner bundle verified")
 
         with tempfile.TemporaryDirectory(prefix="magnitude-g03-icn-") as temporary:
-            root = Path(temporary) / "installation"
+            temporary_root = Path(temporary)
+            root = temporary_root / "installation"
             declaration = build_installation(binary, bundle, root, native_build)
             installed_binary = root / "bin" / binary.name
+            installed_sha = sha256_file(installed_binary)
+            require(installed_sha == report["binaryIntegrity"]["sourceSha256"],
+                    "installed binary SHA-256 differs from source binary")
+            report["binaryIntegrity"].update(installedSha256=installed_sha,
+                installedSize=installed_binary.stat().st_size,
+                installationDeclarationSha256=sha256_file(declaration))
+            report["checks"].append("source and installed binary SHA-256 match")
 
             base_env = os.environ.copy()
             for name in (
@@ -267,14 +348,25 @@ def main() -> int:
                     ("wrong-inference", inference_route, WRONG, "GET"),
                     ("management-on-inference", inference_route, MANAGEMENT, "GET"),
                 ]
+                http_evidence = []
                 for label, path, token, method in rejected:
                     status, response_body = http(origin, path, token, method)
+                    credential_class = ("missing" if token is None else
+                        "legacy" if token == LEGACY else "wrong" if token == WRONG else "cross-role")
+                    http_evidence.append({"case": label, "method": method, "path": path,
+                        "credentialClass": credential_class, "status": status,
+                        "responseBytes": len(response_body),
+                        "responseSha256": hashlib.sha256(response_body).hexdigest()})
                     require(status == 401,
                             f"{label} should be 401, got {status}: {response_body!r}")
+                report["httpCredentialMatrix"] = http_evidence
                 report["checks"].append(
                     "missing, legacy, wrong and cross-role HTTP credentials rejected"
                 )
 
+                mutable_roots = [root, model_store, cache_root]
+                before_filesystem = filesystem_snapshot(mutable_roots)
+                before_databases = database_files(mutable_roots)
                 before_status, before_body = http(origin, management_route, MANAGEMENT)
                 require(before_status == 200, "cannot read management state before negative writes")
                 before = json.loads(before_body)
@@ -285,15 +377,32 @@ def main() -> int:
                     status, response_body = http(
                         origin, management_route, token, "PUT", {"path": "/tmp/unauthorized"}
                     )
+                    http_evidence.append({"case": f"mutation-{label}", "method": "PUT",
+                        "path": management_route, "credentialClass": label, "status": status,
+                        "responseBytes": len(response_body),
+                        "responseSha256": hashlib.sha256(response_body).hexdigest()})
                     require(status == 401,
                             f"unauthorized management mutation {label} returned {status}: {response_body!r}")
                 after_status, after_body = http(origin, management_route, MANAGEMENT)
                 require(after_status == 200, "cannot read management state after negative writes")
                 after = json.loads(after_body)
-                require(before == after,
-                        f"rejected management writes changed state: before={before!r}, after={after!r}")
+                after_filesystem = filesystem_snapshot(mutable_roots)
+                after_databases = database_files(mutable_roots)
+                require(before == after, "rejected writes changed management API state")
+                require(before_filesystem == after_filesystem,
+                        "rejected writes changed installation/model-store/cache filesystem state")
+                require(before_databases == after_databases,
+                        "rejected writes changed database files")
+                report["sideEffectEvidence"] = {
+                    "apiBeforeSha256": hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest(),
+                    "apiAfterSha256": hashlib.sha256(json.dumps(after, sort_keys=True).encode()).hexdigest(),
+                    "filesystemBeforeSha256": hashlib.sha256(json.dumps(before_filesystem, sort_keys=True).encode()).hexdigest(),
+                    "filesystemAfterSha256": hashlib.sha256(json.dumps(after_filesystem, sort_keys=True).encode()).hexdigest(),
+                    "databaseFilesBefore": before_databases, "databaseFilesAfter": after_databases,
+                    "databaseFilesPresent": len(before_databases),
+                    "filesystemEntries": len(before_filesystem), "unchanged": True}
                 report["checks"].append(
-                    "rejected management mutations returned 401 and left state unchanged"
+                    "rejected writes left API, database, installation, model-store and cache state unchanged"
                 )
                 require(child.poll() is None, "ICN exited unexpectedly during HTTP checks")
                 report["checks"].append("service remained alive throughout HTTP checks")
@@ -303,14 +412,34 @@ def main() -> int:
                 # means parent loss and must terminate the process group with exit 91.
                 child.stdin.write(json.dumps({"type": "shutdown"}) + "\n")
                 child.stdin.flush()
+                process_pid = child.pid
                 exit_code = child.wait(timeout=45)
                 require(exit_code == 0, f"ICN graceful shutdown command returned {exit_code}")
                 child.stdin.close()
                 child.stdin = None
+                group_gone = process_group_is_gone(process_pid)
+                try:
+                    os.kill(process_pid, 0)
+                    pid_gone = False
+                except ProcessLookupError:
+                    pid_gone = True
+                except PermissionError:
+                    pid_gone = False
+                listener_closed = port_is_closed(origin)
+                require(group_gone, f"process group {process_pid} remains after shutdown")
+                require(pid_gone, f"PID {process_pid} remains after shutdown")
+                require(listener_closed, f"listener {origin} remains open after shutdown")
                 report["normalExitCode"] = exit_code
-                report["checks"].append("explicit parent shutdown command triggered graceful process exit")
+                report["cleanupEvidence"] = {"pid": process_pid, "exitCode": exit_code,
+                    "pidGone": pid_gone, "processGroupGone": group_gone,
+                    "listenerClosed": listener_closed}
+                report["checks"].append("shutdown returned zero and PID, process group and listener were gone")
                 child = None
 
+        require(temporary_root is not None and not temporary_root.exists(),
+                f"temporary resources were not removed: {temporary_root}")
+        report["cleanupEvidence"]["temporaryRootRemoved"] = True
+        report["checks"].append("temporary installation, model-store and cache resources removed")
         report["passed"] = True
         return_code = 0
     except Exception as error:
