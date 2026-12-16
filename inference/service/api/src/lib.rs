@@ -2872,7 +2872,11 @@ mod tests {
                 .with_management_authorization("management-capability")
                 .with_inference_authorization("inference-capability"),
         );
-        let health = service.clone().oneshot(Request::get("/health").body(Body::empty()).unwrap()).await.unwrap();
+        let health = service
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
 
         for (method, path, token) in [
@@ -2882,11 +2886,18 @@ mod tests {
             ("GET", "/openapi.json", "inference-capability"),
             ("GET", "/v1/models", "management-capability"),
         ] {
-            let denied = service.clone().oneshot(
-                Request::builder().method(method).uri(path)
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(Body::empty()).unwrap()
-            ).await.unwrap();
+            let denied = service
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
         }
 
@@ -2897,24 +2908,46 @@ mod tests {
             ("POST", "/v1/chat/completions", "inference-capability"),
             ("GET", "/v1/models", "inference-capability"),
         ] {
-            let allowed = service.clone().oneshot(
-                Request::builder().method(method).uri(path)
-                    .header("authorization", format!("Bearer {token}"))
-                    .body(Body::empty()).unwrap()
-            ).await.unwrap();
+            let allowed = service
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
             assert_ne!(allowed.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
         }
 
-        for path in ["/api/v1/instances", "/v1/models", "/v1/chat/completions"] {
+        for (method, path) in [
+            ("GET", "/api/v1/instances"),
+            ("GET", "/v1/models"),
+            ("POST", "/v1/chat/completions"),
+        ] {
             for token in ["old-shared-capability", "wrong-capability"] {
-                let denied = service.clone().oneshot(
-                    Request::get(path).header("authorization", format!("Bearer {token}"))
-                        .body(Body::empty()).unwrap()
-                ).await.unwrap();
-                assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{path} {token}");
+                let denied = service
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .header("authorization", format!("Bearer {token}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(denied.status(), StatusCode::UNAUTHORIZED, "{method} {path} {token}");
             }
         }
-        let missing = service.oneshot(Request::get("/api/v1/instances").body(Body::empty()).unwrap()).await.unwrap();
+        let missing = service
+            .oneshot(Request::get("/api/v1/instances").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
         assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
     }
 

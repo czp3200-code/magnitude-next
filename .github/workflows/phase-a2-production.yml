@@ -34,3 +34,30 @@ jobs:
         run: cargo check --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --locked
       - name: Run production crate tests
         run: cargo test --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --locked --no-fail-fast
+
+  g03-dual-capability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Test ICN credential generation and ACN authorization routing
+        run: >-
+          bunx --bun vitest run
+          packages/icn/src/lifecycle/lifecycle.test.ts
+          packages/acn/src/inference-gateway.test.ts
+          packages/acn/src/inference-proxy.test.ts
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path inference/Cargo.toml --all -- --check
+      - name: Test Rust management and inference authorization boundaries
+        run: cargo test --manifest-path inference/Cargo.toml -p magnitude-service-api -p magnitude-service-server --locked --no-fail-fast

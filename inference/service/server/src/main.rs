@@ -386,7 +386,10 @@ mod tests {
         assert!(validate_auth_tokens(Some("management".to_owned()), None).is_err());
         assert!(validate_auth_tokens(Some("same".to_owned()), Some("same".to_owned())).is_err());
         assert!(validate_auth_tokens(Some(String::new()), Some("inference".to_owned())).is_err());
-        assert!(validate_auth_tokens(Some("management".to_owned()), Some("inference".to_owned())).is_ok());
+        assert!(
+            validate_auth_tokens(Some("management".to_owned()), Some("inference".to_owned()))
+                .is_ok()
+        );
     }
 
     #[test]
