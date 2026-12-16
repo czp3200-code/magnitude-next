@@ -57,12 +57,6 @@ enum Command {
         /// Exit when the private owning process closes stdin.
         #[arg(long)]
         exit_on_stdin_eof: bool,
-        /// Required private management capability supplied only through the process environment.
-        #[arg(env = "MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN", hide_env_values = true)]
-        management_auth_token: Option<String>,
-        /// Required private inference capability supplied only through the process environment.
-        #[arg(env = "MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN", hide_env_values = true)]
-        inference_auth_token: Option<String>,
         /// Magnitude-owned model inventory and Hugging Face cache root.
         #[arg(long, visible_alias = "models-dir")]
         model_store: Option<PathBuf>,
@@ -203,8 +197,6 @@ async fn run(command: Command) -> anyhow::Result<()> {
             bind,
             instance_id,
             exit_on_stdin_eof: _,
-            management_auth_token,
-            inference_auth_token,
             model_store,
             cache_root,
             local_models_config,
@@ -215,8 +207,10 @@ async fn run(command: Command) -> anyhow::Result<()> {
             plain,
         } => {
             validate_bind_address(bind)?;
-            let (management_auth_token, inference_auth_token) =
-                validate_auth_tokens(management_auth_token, inference_auth_token)?;
+            let (management_auth_token, inference_auth_token) = validate_auth_tokens(
+                std::env::var("MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN").ok(),
+                std::env::var("MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN").ok(),
+            )?;
             magnitude_service_utils::owner::spawn("the allocator's release of free memory", allocator::release_free_memory());
             let bounds = LoadBounds { weight_bound: weight_cap.map(magnitude_executor::WeightBound::Cap), context_tokens, plain };
             let installation = installation::Installation::load(&installation)
