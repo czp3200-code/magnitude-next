@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: g03-real-icn-\${{ github.ref }}
+  group: g03-real-icn-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -22,18 +22,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      CARGO_TARGET_DIR: \${{ github.workspace }}/inference/target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/inference/target
     steps:
       # actions/checkout's post-job cleanup invokes git submodule foreach even when
       # submodules=false. This repo has a gitlink without a .gitmodules URL; fetch the exact
       # SHA directly and avoid that broken cleanup path.
       - name: Fetch exact commit without checkout submodule cleanup
         env:
-          GITHUB_TOKEN: \${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           git init .
-          git remote add origin "https://github.com/\${GITHUB_REPOSITORY}.git"
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
           git -c http.extraheader="$auth_header" fetch --no-tags --depth=1 origin "$GITHUB_SHA"
           git checkout --detach FETCH_HEAD
@@ -85,9 +85,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: g03-real-icn-process-acceptance-\${{ github.run_id }}
+          name: g03-real-icn-process-acceptance-${{ github.run_id }}
           path: |
             artifacts/g03-real-process/acceptance-report.json
-            \${{ runner.temp }}/g03-checkout-evidence.json
+            ${{ runner.temp }}/g03-checkout-evidence.json
           if-no-files-found: warn
           retention-days: 90
