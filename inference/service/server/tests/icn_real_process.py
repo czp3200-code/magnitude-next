@@ -370,6 +370,7 @@ def main() -> int:
                 require(management_status == 200, f"management capability rejected: {management_status} {management_body!r}")
                 inference_status, inference_body = http(origin, "/v1/models", INFERENCE)
                 require(inference_status == 200, f"inference capability rejected: {inference_status} {inference_body!r}")
+                # Preserve the actual status and response digest for each accepted capability.
                 report["successfulHttpCredentialMatrix"] = [
                     {
                         "case": "valid-management",
