@@ -804,14 +804,21 @@ pub trait ModelResidencyDriver: Clone + Send + Sync + 'static {
 
 pub struct ModelResidency<D: ModelResidencyDriver> {
     controller: D,
+    /// The state currently borrowed by the legacy transition helpers. It is moved into and out
+    /// of `states` at every command boundary; persistent ownership is always keyed by instance ID.
     state: ResidencyState<D::Resident>,
+    states: std::collections::BTreeMap<ModelInstanceId, ResidencyState<D::Resident>>,
+    active_instance: Option<ModelInstanceId>,
+    active_model: Option<ModelId>,
+    /// The currently selected model's waiters. Queues are isolated by model target.
     queue: std::collections::VecDeque<AcquisitionWaiter<D::Resident>>,
+    queues: std::collections::BTreeMap<ModelId, std::collections::VecDeque<AcquisitionWaiter<D::Resident>>>,
     /// Each model's most recent terminal occurrence, in publication order.
     terminals: Vec<ModelInstance>,
     revision: u64,
     next_lease_token: u64,
-    /// The ready instance last published idle ([`ModelResidencyDriver::resident_idle`]).
-    idle: Option<ModelInstanceId>,
+    /// Every ready instance last published idle.
+    idle: std::collections::BTreeSet<ModelInstanceId>,
     /// Whether residency has demand for the device, as it last stood: its end is the driver's
     /// to act on ([`ModelResidencyDriver::demand_ended`]).
     demanded: bool,
@@ -826,11 +833,15 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         Self {
             controller,
             state: ResidencyState::Vacant,
+            states: std::collections::BTreeMap::new(),
+            active_instance: None,
+            active_model: None,
             queue: std::collections::VecDeque::new(),
+            queues: std::collections::BTreeMap::new(),
             terminals: Vec::new(),
             revision: initial_revision,
             next_lease_token: 1,
-            idle: None,
+            idle: std::collections::BTreeSet::new(),
             demanded: false,
         }
     }
