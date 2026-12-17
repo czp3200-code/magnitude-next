@@ -1707,6 +1707,14 @@ impl ModelResidencyDriver for EngineResidency {
         self.demand.lock().expect("device demand").take();
     }
 
+    fn resident_instance_started(&self, instance_id: &ModelInstanceId) {
+        self.environment.device.resident_instance_started(instance_id.clone());
+    }
+
+    fn resident_instance_retired(&self, instance_id: &ModelInstanceId) {
+        self.environment.device.resident_instance_retired(instance_id);
+    }
+
     fn resident_idle(&self, resident: Option<(&ModelInstanceId, &ResidentEngine)>) {
         self.resident_idles(&resident.into_iter().collect::<Vec<_>>());
     }
