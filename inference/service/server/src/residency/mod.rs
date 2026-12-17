@@ -2658,7 +2658,7 @@ mod tests {
             panic!("an inference acquisition is leased")
         };
         drop(first);
-        let ResidencyGrant::Lease(second) = client.acquire(test_target("model-b"), inference()).await.unwrap() else {
+        let ResidencyGrant::Lease(second) = client.acquire(test_target_with_key("model-a", "configuration:model-a-v2"), inference()).await.unwrap() else {
             panic!("an inference acquisition is leased")
         };
         assert_eq!(demand_ends.load(Ordering::Acquire), 0, "the replacement keeps the demand");
@@ -2893,27 +2893,27 @@ mod tests {
     #[tokio::test]
     async fn conflicting_loading_demand_is_fifo_and_stale_stop_cannot_touch_the_successor() {
         let (client, mut loads, _, actor) = test_residency(false);
-        let request = |model_id: &'static str| {
+        let request = |configuration: &'static str| {
             let client = client.clone();
             tokio::spawn(async move {
                 client
                     .acquire(
-                        test_target(model_id),
+                        test_target_with_key("model-a", configuration),
                         ResidencyAcquisition::Inference { progress: None },
                     )
                     .await
             })
         };
-        let first = request("model-a");
+        let first = request("configuration:v1");
         let (first_id, _) = loads.recv().await.expect("first load admitted");
-        let second = request("model-b");
-        let third = request("model-c");
+        let second = request("configuration:v2");
+        let third = request("configuration:v3");
         tokio::task::yield_now().await;
         assert!(loads.try_recv().is_err());
 
         client.stop(first_id.clone()).await.expect("first stop");
         let (second_id, second_model) = loads.recv().await.expect("second load admitted");
-        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
+        assert_eq!(second_model, "hf:test/model-a/model-a.gguf");
         client
             .stop(first_id)
             .await
@@ -2931,7 +2931,7 @@ mod tests {
 
         client.stop(second_id).await.expect("second stop");
         let (third_id, third_model) = loads.recv().await.expect("third load admitted");
-        assert_eq!(third_model, "hf:test/model-c/model-c.gguf");
+        assert_eq!(third_model, "hf:test/model-a/model-a.gguf");
         client.stop(third_id).await.expect("third stop");
         assert_explicit_stop(first.await.expect("first task"));
         assert_explicit_stop(second.await.expect("second task"));
@@ -2958,7 +2958,7 @@ mod tests {
                 code: "worker_lost".into(), message: "first worker exited".into(), retryable: true,
             },
         });
-        // Queuing B after the failure waits for A's worker to retire.
+        // B has an independent state while A's failed worker retires.
         let second = warm("model-b").await;
         client.stop(second.clone()).await.unwrap();
         let snapshot = client.snapshot().await.unwrap();
@@ -3073,13 +3073,13 @@ mod tests {
                 let snapshot = client.snapshot().await.unwrap();
                 assert_eq!(snapshot.instances[0].id, instance_id);
                 assert!(matches!(snapshot.instances[0].lifecycle, ModelInstanceLifecycle::Stopping { .. }));
-                assert!(client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await.is_err());
+                assert!(client .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm).await.is_err());
                 assert!(client.release_packages(vec![ModelPackageId("test-package".into())], LoadedPackages::Stop).await.is_err());
                 assert!(loads.try_recv().is_err());
                 worker.fail_retirement.store(false, Ordering::Release);
                 client.stop(instance_id).await.expect("retry retires canceled load worker");
                 let next = tokio::spawn({ let client = client.clone(); async move {
-                    client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await
+                    client .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm).await
                 }});
                 let (next_id, _) = loads.recv().await.unwrap();
                 client.stop(next_id).await.unwrap();
@@ -3179,7 +3179,7 @@ mod tests {
                         Err(InventoryError::ModelOperation { code, .. }) if code == "fixture_failure"));
                 }
                 // The next admission waits on cleanup and must receive its failure, not start a successor.
-                assert!(matches!(client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await,
+                assert!(matches!(client .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm).await,
                     Err(InventoryError::ModelOperation { code, .. }) if code == "worker_retirement_failed"));
                 let snapshot = client.snapshot().await.unwrap();
                 assert_eq!(snapshot.instances.len(), 1);
@@ -3195,7 +3195,7 @@ mod tests {
                 assert!(matches!(&terminal.lifecycle, ModelInstanceLifecycle::Failed { failure }
                     if serde_json::to_string(failure).unwrap().contains("fixture_failure")));
                 let next = tokio::spawn({ let client = client.clone(); async move {
-                    client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await
+                    client .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm).await
                 }});
                 let (next_id, _) = loads.recv().await.unwrap();
                 client.stop(next_id).await.unwrap();
@@ -3217,19 +3217,19 @@ mod tests {
                 let failed = if explicit_stop {
                     client.stop(first_id.clone()).await
                 } else {
-                    client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await.map(|_| ())
+                    client .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm).await.map(|_| ())
                 };
                 assert!(matches!(failed, Err(InventoryError::ModelOperation { code, .. }) if code == "worker_retirement_failed"));
                 let snapshot = client.snapshot().await.unwrap();
                 assert_eq!(snapshot.instances.len(), 1);
                 assert_eq!(snapshot.instances[0].id, first_id);
                 assert!(matches!(snapshot.instances[0].lifecycle, ModelInstanceLifecycle::Stopping { .. }));
-                assert!(client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await.is_err());
+                assert!(client .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm).await.is_err());
                 assert!(client.release_packages(vec![ModelPackageId("test-package".into())], LoadedPackages::Stop).await.is_err());
                 assert!(loads.try_recv().is_err(), "unproven retirement admitted a new load");
                 worker.fail_retirement.store(false, Ordering::Release);
                 client.stop(first_id.clone()).await.expect("retry retires the same worker");
-                client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await.unwrap();
+                client .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm).await.unwrap();
                 let (next_id, _) = loads.recv().await.unwrap();
                 assert_ne!(first_id, next_id);
                 client.stop(next_id).await.unwrap();
@@ -3247,7 +3247,7 @@ mod tests {
             client.acquire(test_target("model-a"), ResidencyAcquisition::Warm).await.unwrap()
         else { panic!("expected a warmed model") };
         loads.recv().await.unwrap();
-        let replace = || Box::pin(client.acquire(test_target("model-b"), ResidencyAcquisition::Warm));
+        let replace = || Box::pin(client.acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm));
 
         // Abandoned before admission, with no lease to protect the resident.
         let mut queued = replace();
@@ -3300,7 +3300,7 @@ mod tests {
             let client = client.clone();
             async move {
                 client
-                    .acquire(test_target("model-b"), ResidencyAcquisition::Warm)
+                     .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm)
                     .await
             }
         });
@@ -3508,12 +3508,12 @@ mod tests {
             let client = client.clone();
             async move {
                 client
-                    .acquire(test_target("model-b"), ResidencyAcquisition::Warm)
+                     .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm)
                     .await
             }
         });
         let (second_id, second_model) = loads.recv().await.expect("second load preempts first");
-        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
+        assert_eq!(second_model, "hf:test/model-a/model-a.gguf");
         assert_ne!(first_id, second_id);
         assert_explicit_stop(first.await.expect("first task"));
 
@@ -3557,12 +3557,12 @@ mod tests {
             let client = client.clone();
             async move {
                 client
-                    .acquire(test_target("model-b"), ResidencyAcquisition::Warm)
+                     .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm)
                     .await
             }
         });
         let (second_id, second_model) = loads.recv().await.expect("warm load preempts inference");
-        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
+        assert_eq!(second_model, "hf:test/model-a/model-a.gguf");
         assert_ne!(first_id, second_id);
         assert_explicit_stop(first.await.expect("preempted inference gets stopped error"));
 
@@ -3589,14 +3589,14 @@ mod tests {
             async move {
                 client
                     .acquire(
-                        test_target("model-b"),
+                        test_target_with_key("model-a", "configuration:v2"),
                         ResidencyAcquisition::Inference { progress: None },
                     )
                     .await
             }
         });
         let (second_id, second_model) = loads.recv().await.expect("inference preempts warm load");
-        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
+        assert_eq!(second_model, "hf:test/model-a/model-a.gguf");
         assert_ne!(first_id, second_id);
         assert_explicit_stop(first.await.expect("warm load superseded"));
 
@@ -3626,7 +3626,7 @@ mod tests {
             async move {
                 client
                     .acquire(
-                        test_target("model-b"),
+                        test_target_with_key("model-a", "configuration:v2"),
                         ResidencyAcquisition::Inference { progress: None },
                     )
                     .await
@@ -3643,7 +3643,7 @@ mod tests {
             .recv()
             .await
             .expect("cancelling first inference immediately advances to second");
-        assert_eq!(second_model, "hf:test/model-b/model-b.gguf");
+        assert_eq!(second_model, "hf:test/model-a/model-a.gguf");
         assert_ne!(first_id, second_id);
 
         client.stop(second_id).await.expect("cleanup stop");
@@ -3752,7 +3752,7 @@ mod tests {
             let client = client.clone();
             async move {
                 client
-                    .acquire(test_target("model-b"), ResidencyAcquisition::Warm)
+                     .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm)
                     .await
             }
         });
@@ -3777,12 +3777,12 @@ mod tests {
         }
         assert!(stopping, "model-a should be stopping for replacement");
 
-        // Model-c arrives before model-a finishes retiring: model-b is superseded immediately.
+        // A newer configuration arrives before the old one finishes retiring: the intermediate target is superseded.
         let c = tokio::spawn({
             let client = client.clone();
             async move {
                 client
-                    .acquire(test_target("model-c"), ResidencyAcquisition::Warm)
+                     .acquire(test_target_with_key("model-a", "configuration:v3"), ResidencyAcquisition::Warm)
                     .await
             }
         });
@@ -3820,7 +3820,7 @@ mod tests {
             let client = client.clone();
             async move {
                 client
-                    .acquire(test_target("model-b"), ResidencyAcquisition::Warm)
+                     .acquire(test_target_with_key("model-a", "configuration:v2"), ResidencyAcquisition::Warm)
                     .await
             }
         });
