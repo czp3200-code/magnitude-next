@@ -2564,8 +2564,8 @@ mod tests {
         fn resident_idles(&self, residents: &[(&ModelInstanceId, &TestResident)]) {
             let published = match residents {
                 [] => Published::Gone,
-                [(_, resident)] => Published::Idle((*resident).clone()),
-                _ => Published::IdleSet(residents.iter().map(|(_, resident)| (*resident).clone()).collect()),
+                [(_, resident)] => Published::Idle((**resident).clone()),
+                _ => Published::IdleSet(residents.iter().map(|(_, resident)| (**resident).clone()).collect()),
             };
             self.idles.lock().unwrap().push(published);
         }
