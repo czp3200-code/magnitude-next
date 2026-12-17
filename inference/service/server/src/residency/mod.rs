@@ -4161,11 +4161,11 @@ mod tests {
             ResidencyGrant::Lease(_) => panic!("warm acquisition returned a lease"),
         };
         loads.recv().await.expect("B load");
-        let workers = workers.lock().expect("test workers lock");
-        assert_eq!(workers.len(), 2);
-        workers[0].fail_retirement.store(true, Ordering::Release);
-        workers[1].fail_retirement.store(true, Ordering::Release);
-        drop(workers);
+        let worker_handles = workers.lock().expect("test workers lock");
+        assert_eq!(worker_handles.len(), 2);
+        worker_handles[0].fail_retirement.store(true, Ordering::Release);
+        worker_handles[1].fail_retirement.store(true, Ordering::Release);
+        drop(worker_handles);
 
         assert!(matches!(
             client.stop(a.clone()).await,
@@ -4183,7 +4183,7 @@ mod tests {
         assert!(snapshot.instances.iter().any(|instance| instance.id == a));
         assert!(snapshot.instances.iter().any(|instance| instance.id == b));
 
-        for worker in workers.iter() {
+        for worker in workers.lock().expect("test workers lock").iter() {
             worker.fail_retirement.store(false, Ordering::Release);
         }
         client.stop(a.clone()).await.expect("A retirement retry");
