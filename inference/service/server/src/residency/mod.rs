@@ -4071,4 +4071,79 @@ mod tests {
         actor.abort();
     }
 
+
+    /// A and B own independent Loading and Ready states. Progress, completion and release events
+    /// are routed by instance ID, so stopping A cannot replace or terminalize B.
+    #[tokio::test]
+    async fn two_models_load_ready_and_release_independently() {
+        let (client, mut loads, _, actor) = test_residency(false);
+        let acquire = |model: &'static str| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client.acquire(test_target(model), ResidencyAcquisition::Warm).await
+            })
+        };
+        let a = acquire("model-a");
+        let b = acquire("model-b");
+        let (a_id, a_model) = loads.recv().await.expect("model A load started");
+        let (b_id, b_model) = loads.recv().await.expect("model B load started");
+        assert_eq!(a_model, "hf:test/model-a/model-a.gguf");
+        assert_eq!(b_model, "hf:test/model-b/model-b.gguf");
+        assert_ne!(a_id, b_id);
+
+        let snapshot = client.snapshot().await.unwrap();
+        assert_eq!(snapshot.instances.len(), 2);
+        assert!(snapshot.instances.iter().all(|instance| {
+            matches!(instance.lifecycle, ModelInstanceLifecycle::Loading { .. })
+        }));
+
+        client.notifier().send(ResidencyNotification::LoadProgress {
+            instance_id: a_id.clone(),
+            stage: ModelLoadStage::Preparing,
+            fraction: 0.25,
+            details: None,
+            planned_allocation: None,
+        });
+        let snapshot = client.snapshot().await.unwrap();
+        let a_loading = snapshot.instances.iter().find(|instance| instance.id == a_id).unwrap();
+        let b_loading = snapshot.instances.iter().find(|instance| instance.id == b_id).unwrap();
+        assert!(matches!(a_loading.lifecycle, ModelInstanceLifecycle::Loading { fraction, .. } if fraction == 0.25));
+        assert!(matches!(b_loading.lifecycle, ModelInstanceLifecycle::Loading { fraction, .. } if fraction == 0.0));
+
+        let prepared = |model: &'static str| PreparedResidency {
+            package_ids: vec![ModelPackageId(format!("pkg-{model}"))],
+            allocation: allocation(1),
+            device: test_device(),
+            devices: vec![test_device()],
+            mesh: None,
+            worker: Arc::new(TestResidencyWorker::default()),
+            resident: model.to_owned(),
+        };
+        client.load_completion().finish(a_id.clone(), Ok(prepared("model-a")));
+        client.load_completion().finish(b_id.clone(), Ok(prepared("model-b")));
+        let a_ready = a.await.unwrap().expect("A becomes ready");
+        let b_ready = b.await.unwrap().expect("B becomes ready");
+        assert!(matches!(a_ready, ResidencyGrant::Ready(ref instance) if instance.id == a_id));
+        assert!(matches!(b_ready, ResidencyGrant::Ready(ref instance) if instance.id == b_id));
+
+        let snapshot = client.snapshot().await.unwrap();
+        assert_eq!(snapshot.instances.len(), 2);
+        assert!(snapshot.instances.iter().all(|instance| {
+            matches!(instance.lifecycle, ModelInstanceLifecycle::Ready { .. })
+        }));
+
+        client.stop(a_id.clone()).await.expect("A releases independently");
+        let snapshot = client.snapshot().await.unwrap();
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == a_id
+                && matches!(instance.lifecycle, ModelInstanceLifecycle::Stopped { .. })
+        }));
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == b_id
+                && matches!(instance.lifecycle, ModelInstanceLifecycle::Ready { .. })
+        }));
+        client.stop(b_id).await.expect("B releases independently");
+        actor.abort();
+    }
+
 }
