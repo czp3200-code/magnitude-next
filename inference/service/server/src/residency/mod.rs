@@ -784,8 +784,22 @@ pub trait ModelResidencyDriver: Clone + Send + Sync + 'static {
     fn demand_ended(&self);
     /// The ready instance holding `resident` is idle (no lease holds it), or none is.
     fn resident_idle(&self, resident: Option<(&ModelInstanceId, &Self::Resident)>);
+    /// All ready instances currently idle. Drivers that support concurrent residency override
+    /// this to publish the complete set atomically; the default preserves single-instance drivers.
+    fn resident_idles(&self, residents: &[(&ModelInstanceId, &Self::Resident)]) {
+        match residents {
+            [] => self.resident_idle(None),
+            [resident] => self.resident_idle(Some(*resident)),
+            _ => self.resident_idle(None),
+        }
+    }
     /// The idle ready instance was leased for a request, which ends its idleness.
     fn resident_leased(&self);
+    /// One exact idle instance was leased. The default falls back to the legacy single-resident
+    /// callback; multi-instance drivers should remove only this instance from their idle set.
+    fn resident_leased_instance(&self, _instance_id: &ModelInstanceId) {
+        self.resident_leased();
+    }
 }
 
 pub struct ModelResidency<D: ModelResidencyDriver> {
