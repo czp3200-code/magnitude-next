@@ -12,6 +12,7 @@
 //! It also publishes the resident engine's census as the engine pushes each change, which the
 //! instance's status shows.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
@@ -58,7 +59,9 @@ struct Supervised {
 
 struct Inner {
     notifier: ResidencyNotifier,
-    supervised: Mutex<Option<Supervised>>,
+    /// Every ready instance is supervised independently. A worker ending or publishing a census
+    /// must never replace or retire another instance's supervision.
+    supervised: Mutex<BTreeMap<ModelInstanceId, Supervised>>,
 }
 
 /// The resident-worker supervisor. Cloning shares one supervisor.
@@ -73,7 +76,7 @@ impl MemorySupervisor {
         Self {
             inner: Arc::new(Inner {
                 notifier,
-                supervised: Mutex::new(None),
+                supervised: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -81,7 +84,21 @@ impl MemorySupervisor {
     /// Read the worker resident at the start of the observation. Its failure is the
     /// result of that reading, even if the resident changes while it is answering.
     pub async fn observe_resident(&self) -> Result<Option<MemoryObservation>, RequestError> {
-        let engine = self.inner.lock().as_ref().map(|resident| Arc::clone(&resident.engine));
+        // Compatibility for the single-observation endpoint: choose the lowest stable instance
+        // ID. Multi-instance callers should use `observe_instance` to avoid ambiguity.
+        let engine = self.inner.lock().values().next().map(|resident| Arc::clone(&resident.engine));
+        match engine {
+            Some(engine) => engine.observe().await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Observe one exact resident; a concurrent instance cannot be substituted underneath it.
+    pub async fn observe_instance(
+        &self,
+        instance_id: &ModelInstanceId,
+    ) -> Result<Option<MemoryObservation>, RequestError> {
+        let engine = self.inner.lock().get(instance_id).map(|resident| Arc::clone(&resident.engine));
         match engine {
             Some(engine) => engine.observe().await.map(Some),
             None => Ok(None),
@@ -96,7 +113,7 @@ impl MemorySupervisor {
         engine: Arc<dyn SupervisedEngine>,
         context_window_tokens: u32,
     ) {
-        *self.inner.lock() = Some(Supervised {
+        self.inner.lock().insert(instance_id.clone(), Supervised {
             instance_id: instance_id.clone(),
             worker,
             engine: Arc::clone(&engine),
@@ -113,7 +130,7 @@ impl MemorySupervisor {
 }
 
 impl Inner {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Supervised>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<ModelInstanceId, Supervised>> {
         self.supervised.lock().expect("supervisor state lock")
     }
 
@@ -126,7 +143,7 @@ impl Inner {
     /// The engine of `instance_id` stopped serving with `error`: release the instance as one
     /// unloaded under memory pressure, or fail it. An instance no longer supervised is past it.
     async fn ended(&self, instance_id: &ModelInstanceId, error: RequestError) {
-        let Some(supervised) = self.lock().take_if(|supervised| supervised.instance_id == *instance_id) else {
+        let Some(supervised) = self.lock().remove(instance_id) else {
             return;
         };
         if let RequestError::ModelUnloaded {
@@ -174,10 +191,7 @@ impl Inner {
             // A closed engine is its watch's to report.
             let Ok((pushed, census)) = engine.census(seen).await else { return };
             seen = pushed;
-            let current = self
-                .lock()
-                .as_ref()
-                .is_some_and(|supervised| supervised.instance_id == instance_id);
+            let current = self.lock().contains_key(&instance_id);
             if !current {
                 return;
             }
@@ -185,7 +199,7 @@ impl Inner {
                 Ok(allocation) => allocation,
                 // A census outside the contract's bounds is the engine's failure.
                 Err(error) => {
-                    if let Some(supervised) = self.lock().take_if(|supervised| supervised.instance_id == instance_id) {
+                    if let Some(supervised) = self.lock().remove(&instance_id) {
                         self.notifier.send(ResidencyNotification::WorkerFailed {
                             instance_id: supervised.instance_id,
                             failure: ModelOperationFailure::new("worker_census_invalid", error.to_string(), false),
@@ -296,7 +310,7 @@ mod tests {
 
     fn supervise(fixture: &Fixture) -> Arc<ScriptedWorker> {
         let worker = Arc::new(ScriptedWorker::default());
-        *fixture.inner.lock() = Some(Supervised {
+        fixture.inner.lock().insert(instance(), Supervised {
             instance_id: instance(),
             worker: worker.clone(),
             engine: Arc::new(ScriptedEngine),
@@ -317,7 +331,7 @@ mod tests {
     /// its worker; nothing reloads, and the instance is supervised no more.
     #[tokio::test]
     async fn engine_unload_for_memory_pressure_releases_the_instance() {
-        let mut fixture = fixture();
+        let fixture = fixture();
         let worker = supervise(&fixture);
         fixture
             .inner
@@ -336,7 +350,7 @@ mod tests {
                 ..
             }
         ));
-        assert!(fixture.inner.lock().is_none());
+        assert!(fixture.inner.lock().is_empty());
         assert!(fixture.notifications.try_recv().is_err(), "nothing reloads");
     }
 
@@ -344,7 +358,7 @@ mod tests {
     /// exit and what it said of it. The end of an instance no longer supervised reports nothing.
     #[tokio::test]
     async fn worker_loss_fails_the_instance_once() {
-        let mut fixture = fixture();
+        let fixture = fixture();
         supervise(&fixture);
         let lost = || RequestError::WorkerLost {
             reason: "gone".to_owned(),
@@ -358,4 +372,31 @@ mod tests {
         fixture.inner.ended(&instance(), lost()).await;
         assert!(fixture.notifications.try_recv().is_err());
     }
+
+    /// Two ready workers keep independent supervision: ending A must not erase B, and B's
+    /// observation remains available after A has terminalized.
+    #[tokio::test]
+    async fn two_instances_are_supervised_and_retired_independently() {
+        let fixture = fixture();
+        let a = ModelInstanceId("instance-a".to_owned());
+        let b = ModelInstanceId("instance-b".to_owned());
+        let worker_a = Arc::new(ScriptedWorker::default());
+        let worker_b = Arc::new(ScriptedWorker::default());
+        for (id, worker) in [(a.clone(), worker_a), (b.clone(), worker_b)] {
+            fixture.inner.lock().insert(id.clone(), Supervised {
+                instance_id: id,
+                worker,
+                engine: Arc::new(ScriptedEngine),
+            });
+        }
+        assert_eq!(fixture.inner.lock().len(), 2);
+        fixture.inner.ended(&a, RequestError::WorkerLost { reason: "A exited".to_owned() }).await;
+        assert!(!fixture.inner.lock().contains_key(&a));
+        assert!(fixture.inner.lock().contains_key(&b));
+        assert!(matches!(fixture.notifications.try_recv().unwrap(), ResidencyNotification::WorkerFailed { instance_id, .. } if instance_id == a));
+        let supervisor = MemorySupervisor { inner: fixture.inner.clone() };
+        assert!(matches!(supervisor.observe_instance(&b).await, Err(RequestError::Overloaded)));
+        assert_eq!(fixture.inner.lock().len(), 1);
+    }
+
 }
