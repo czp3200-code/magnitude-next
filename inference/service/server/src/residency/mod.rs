@@ -846,6 +846,79 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         }
     }
 
+    fn state_instance_id(state: &ResidencyState<D::Resident>) -> Option<ModelInstanceId> {
+        match state {
+            ResidencyState::Vacant => None,
+            ResidencyState::Loading(loading) => Some(loading.instance.id.clone()),
+            ResidencyState::Ready(ready) => Some(ready.instance.id.clone()),
+            ResidencyState::Releasing(releasing) => Some(releasing.instance.id.clone()),
+        }
+    }
+
+    fn state_model_id(state: &ResidencyState<D::Resident>) -> Option<ModelId> {
+        match state {
+            ResidencyState::Vacant => None,
+            ResidencyState::Loading(loading) => Some(loading.instance.model_id.clone()),
+            ResidencyState::Ready(ready) => Some(ready.instance.model_id.clone()),
+            ResidencyState::Releasing(releasing) => Some(releasing.instance.model_id.clone()),
+        }
+    }
+
+    /// Persist the working slot before selecting another instance. The actor's long-lived state
+    /// collection is always keyed by ModelInstanceId; the working slot exists only to reuse the
+    /// already-proven transition machinery while one event is handled.
+    fn persist_active(&mut self) {
+        let instance_id = self.active_instance.take().or_else(|| Self::state_instance_id(&self.state));
+        let state = std::mem::replace(&mut self.state, ResidencyState::Vacant);
+        if let Some(instance_id) = instance_id
+            && !matches!(state, ResidencyState::Vacant)
+        {
+            self.states.insert(instance_id, state);
+        }
+        if let Some(model_id) = self.active_model.take() {
+            let queue = std::mem::take(&mut self.queue);
+            if !queue.is_empty() {
+                self.queues.insert(model_id, queue);
+            }
+        }
+    }
+
+    /// Select the state and queue for a model target. Different models can now progress without
+    /// replacing one another; a changed configuration of the same model still uses its existing
+    /// replacement state machine.
+    fn activate_model(&mut self, model_id: &ModelId) {
+        self.persist_active();
+        self.active_model = Some(model_id.clone());
+        self.queue = self.queues.remove(model_id).unwrap_or_default();
+        let instance_id = self.states.iter().find_map(|(instance_id, state)| {
+            (Self::state_model_id(state).as_ref() == Some(model_id)).then(|| instance_id.clone())
+        });
+        if let Some(instance_id) = instance_id {
+            self.active_instance = Some(instance_id.clone());
+            self.state = self.states.remove(&instance_id).expect("selected model state exists");
+        } else {
+            self.active_instance = None;
+            self.state = ResidencyState::Vacant;
+        }
+    }
+
+    /// Route an asynchronous completion or an instance-scoped command to exactly its owner.
+    fn activate_instance(&mut self, instance_id: &ModelInstanceId) {
+        self.persist_active();
+        self.active_instance = Some(instance_id.clone());
+        if let Some(state) = self.states.remove(instance_id) {
+            self.active_model = Self::state_model_id(&state);
+            self.queue = self.active_model.as_ref()
+                .and_then(|model_id| self.queues.remove(model_id))
+                .unwrap_or_default();
+            self.state = state;
+        } else {
+            self.active_model = None;
+            self.queue.clear();
+            self.state = ResidencyState::Vacant;
+        }
+    }
+
     /// Publish the ready instance's idleness once it changes: idle while no lease holds it.
     fn publish_idle(&mut self) {
         let idle = match &self.state {
