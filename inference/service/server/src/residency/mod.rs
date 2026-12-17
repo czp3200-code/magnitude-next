@@ -808,6 +808,9 @@ pub struct ModelResidency<D: ModelResidencyDriver> {
     /// of `states` at every command boundary; persistent ownership is always keyed by instance ID.
     state: ResidencyState<D::Resident>,
     states: std::collections::BTreeMap<ModelInstanceId, ResidencyState<D::Resident>>,
+    /// Reverse index for the one current residency per model. The state map remains keyed by
+    /// stable instance ID; this index avoids scanning unrelated instances on model acquisition.
+    model_index: std::collections::BTreeMap<ModelId, ModelInstanceId>,
     active_instance: Option<ModelInstanceId>,
     active_model: Option<ModelId>,
     /// The currently selected model's waiters. Queues are isolated by model target.
@@ -834,6 +837,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             controller,
             state: ResidencyState::Vacant,
             states: std::collections::BTreeMap::new(),
+            model_index: std::collections::BTreeMap::new(),
             active_instance: None,
             active_model: None,
             queue: std::collections::VecDeque::new(),
@@ -869,13 +873,21 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     /// already-proven transition machinery while one event is handled.
     fn persist_active(&mut self) {
         let instance_id = self.active_instance.take().or_else(|| Self::state_instance_id(&self.state));
+        let model_id = self.active_model.take().or_else(|| Self::state_model_id(&self.state));
         let state = std::mem::replace(&mut self.state, ResidencyState::Vacant);
-        if let Some(instance_id) = instance_id
-            && !matches!(state, ResidencyState::Vacant)
-        {
-            self.states.insert(instance_id, state);
+        if let Some(instance_id) = instance_id {
+            if !matches!(state, ResidencyState::Vacant) {
+                if let Some(model_id) = model_id.as_ref() {
+                    self.model_index.insert(model_id.clone(), instance_id.clone());
+                }
+                self.states.insert(instance_id, state);
+            } else if let Some(model_id) = model_id.as_ref()
+                && self.model_index.get(model_id) == Some(&instance_id)
+            {
+                self.model_index.remove(model_id);
+            }
         }
-        if let Some(model_id) = self.active_model.take() {
+        if let Some(model_id) = model_id {
             let queue = std::mem::take(&mut self.queue);
             if !queue.is_empty() {
                 self.queues.insert(model_id, queue);
@@ -890,9 +902,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         self.persist_active();
         self.active_model = Some(model_id.clone());
         self.queue = self.queues.remove(model_id).unwrap_or_default();
-        let instance_id = self.states.iter().find_map(|(instance_id, state)| {
-            (Self::state_model_id(state).as_ref() == Some(model_id)).then(|| instance_id.clone())
-        });
+        let instance_id = self.model_index.get(model_id).cloned();
         if let Some(instance_id) = instance_id {
             self.active_instance = Some(instance_id.clone());
             self.state = self.states.remove(&instance_id).expect("selected model state exists");
@@ -2591,6 +2601,65 @@ mod tests {
         };
         let actor = tokio::spawn(ModelResidency::new(driver).run(inbox));
         (client, load_events, workers, actor)
+    }
+
+    #[test]
+    fn model_index_selects_one_instance_without_disturbing_other_models() {
+        let (client, _inbox) = ResidencyClient::channel();
+        let (loads, _load_events) = tokio::sync::mpsc::unbounded_channel();
+        let driver = TestResidencyDriver {
+            client,
+            next_instance_id: Arc::new(AtomicU64::new(1)),
+            loads,
+            auto_ready: false,
+            workers: Arc::default(),
+            idle_timeout: std::time::Duration::from_secs(600),
+            idles: Arc::default(),
+            sequences: Arc::default(),
+            demand_ends: Arc::new(AtomicUsize::new(0)),
+        };
+        let mut residency = ModelResidency::new(driver);
+        let target_a = test_target("model-a");
+        let target_b = test_target("model-b");
+        let instance_a = ModelInstanceId("instance-a".to_owned());
+        let instance_b = ModelInstanceId("instance-b".to_owned());
+        let ready = |instance_id: ModelInstanceId, target: &ResolvedResidencyTarget, resident: &str| {
+            ResidencyState::Ready(ReadyResidency {
+                instance: ModelInstance {
+                    id: instance_id,
+                    model_id: target.model_id.clone(),
+                    lifecycle: ModelInstanceLifecycle::Ready {
+                        allocation: allocation(1),
+                        device: test_device(),
+                        devices: vec![test_device()],
+                        mesh: None,
+                    },
+                },
+                configuration_key: target.configuration_key.clone(),
+                stable_auto_key: target.stable_auto_key.clone(),
+                resources: ResidentResources {
+                    package_ids: Vec::new(),
+                    worker: Arc::new(TestResidencyWorker::default()),
+                    resident: resident.to_owned(),
+                    leases: std::collections::BTreeSet::new(),
+                },
+                idle_deadline: None,
+            })
+        };
+
+        residency.states.insert(instance_a.clone(), ready(instance_a.clone(), &target_a, "A"));
+        residency.states.insert(instance_b.clone(), ready(instance_b.clone(), &target_b, "B"));
+        residency.model_index.insert(target_a.model_id.clone(), instance_a.clone());
+        residency.model_index.insert(target_b.model_id.clone(), instance_b.clone());
+
+        residency.activate_model(&target_b.model_id);
+        assert_eq!(ModelResidency::<TestResidencyDriver>::state_instance_id(&residency.state), Some(instance_b.clone()));
+        residency.persist_active();
+
+        assert_eq!(residency.model_index.get(&target_a.model_id), Some(&instance_a));
+        assert_eq!(residency.model_index.get(&target_b.model_id), Some(&instance_b));
+        assert!(residency.states.contains_key(&instance_a));
+        assert!(residency.states.contains_key(&instance_b));
     }
 
     /// The ready instance is published idle while no lease holds it, and no longer once one does
