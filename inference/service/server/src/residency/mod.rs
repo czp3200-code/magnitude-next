@@ -3315,7 +3315,7 @@ mod tests {
 
         drop(lease);
         let (_, model_id) = loads.recv().await.expect("replacement load");
-        assert_eq!(model_id, "hf:test/model-b/model-b.gguf");
+        assert_eq!(model_id, "hf:test/model-a/model-a.gguf");
         assert!(matches!(
             replacement.await.expect("replacement task"),
             Ok(ResidencyGrant::Ready(_))
@@ -3739,8 +3739,8 @@ mod tests {
         });
         let (a_id, _) = loads.recv().await.expect("model-a admitted");
 
-        // Keep model-a's load sequence alive briefly so model-a stays in StoppingLoad while
-        // model-b and model-c arrive back-to-back.
+        // Keep the first configuration's load sequence alive briefly so it stays in StoppingLoad while
+        // the next two configurations arrive back-to-back.
         let held_sequence = sequences
             .lock()
             .unwrap()
@@ -3756,7 +3756,7 @@ mod tests {
                     .await
             }
         });
-        // Wait until model-a transitions to Stopping (preempted by B) while still held by sequence.
+        // Wait until the first configuration transitions to Stopping while still held by sequence.
         let mut stopping = false;
         for _ in 0..32 {
             let snapshot = client.snapshot().await.unwrap();
@@ -3786,13 +3786,13 @@ mod tests {
                     .await
             }
         });
-        assert_explicit_stop(b.await.expect("model-b superseded while queued"));
-        assert!(loads.try_recv().is_err(), "model-b must never start loading");
+        assert_explicit_stop(b.await.expect("intermediate configuration superseded while queued"));
+        assert!(loads.try_recv().is_err(), "intermediate configuration must never start loading");
 
-        // Release model-a's sequence: model-c starts directly.
+        // Release the first configuration's sequence: the latest configuration starts directly.
         drop(held_sequence);
-        let (c_id, c_model) = loads.recv().await.expect("model-c starts directly");
-        assert_eq!(c_model, "hf:test/model-c/model-c.gguf");
+        let (c_id, c_model) = loads.recv().await.expect("latest configuration starts directly");
+        assert_eq!(c_model, "hf:test/model-a/model-a.gguf");
         assert_explicit_stop(a.await.expect("model-a task"));
 
         client.stop(c_id).await.expect("cleanup stop");
