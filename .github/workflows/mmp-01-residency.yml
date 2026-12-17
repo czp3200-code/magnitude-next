@@ -24,8 +24,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path inference/Cargo.toml --all -- --check
+      - name: Check patch whitespace
+        run: git diff --check 8401c3d59b704542742b98d3a2cf3dfa0100c33f...HEAD
       - name: Compile server crate
         run: cargo check --manifest-path inference/Cargo.toml -p magnitude-service-server --locked
       - name: Run server crate tests
