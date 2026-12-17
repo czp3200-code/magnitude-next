@@ -919,16 +919,29 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         }
     }
 
-    /// Publish the ready instance's idleness once it changes: idle while no lease holds it.
+    /// Publish the complete set of ready instances with no active leases.
     fn publish_idle(&mut self) {
-        let idle = match &self.state {
-            ResidencyState::Ready(ready) if ready.resources.leases.is_empty() => Some(ready),
-            _ => None,
-        };
-        let instance = idle.map(|ready| ready.instance.id.clone());
-        if instance != self.idle {
-            self.controller.resident_idle(idle.map(|ready| (&ready.instance.id, &ready.resources.resident)));
-            self.idle = instance;
+        let mut residents = self.states.iter().filter_map(|(instance_id, state)| {
+            match state {
+                ResidencyState::Ready(ready) if ready.resources.leases.is_empty() => {
+                    Some((instance_id.clone(), ready.resources.resident.clone()))
+                }
+                _ => None,
+            }
+        }).collect::<Vec<_>>();
+        if let (Some(instance_id), ResidencyState::Ready(ready)) =
+            (self.active_instance.clone(), &self.state)
+            && ready.resources.leases.is_empty()
+        {
+            residents.push((instance_id, ready.resources.resident.clone()));
+        }
+        let instances = residents.iter().map(|(instance_id, _)| instance_id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        if instances != self.idle {
+            let references = residents.iter().map(|(instance_id, resident)| (instance_id, resident))
+                .collect::<Vec<_>>();
+            self.controller.resident_idles(&references);
+            self.idle = instances;
         }
     }
 
@@ -988,7 +1001,10 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     /// Tell the driver once residency's demand for the device ends: a load takes the device as
     /// demand begins, so its start is the load's, and only its end the driver's.
     fn publish_demand(&mut self) {
-        let demanded = !matches!(self.state, ResidencyState::Vacant) || !self.queue.is_empty();
+        let demanded = !self.states.is_empty()
+            || !matches!(self.state, ResidencyState::Vacant)
+            || !self.queue.is_empty()
+            || self.queues.values().any(|queue| !queue.is_empty());
         if self.demanded && !demanded {
             self.controller.demand_ended();
         }
@@ -1490,7 +1506,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         self.next_lease_token = self.next_lease_token.saturating_add(1);
         // The instance stops being idle before the lease is handed out, so nothing measured
         // beside it starts once its holder could be served.
-        if self.idle.take().is_some() {
+        if self.idle.remove(&ready.instance.id) {
             self.controller.resident_leased_instance(&ready.instance.id);
         }
         ready.resources.leases.insert(token);
@@ -1899,13 +1915,14 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     }
 
     fn retirement_failure(&self) -> Option<&ModelOperationFailure> {
-        match &self.state {
+        let failure = |state: &ResidencyState<D::Resident>| match state {
             ResidencyState::Releasing(ReleasingResidency {
                 operation: ReleaseOperation::RetirementFailed { failure, .. },
                 ..
             }) => Some(failure),
             _ => None,
-        }
+        };
+        failure(&self.state).or_else(|| self.states.values().find_map(failure))
     }
 
     fn worker_failed(&mut self, instance_id: ModelInstanceId, failure: ModelOperationFailure) {
@@ -2129,13 +2146,23 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     }
 
     fn snapshot(&self) -> ModelInstancesSnapshot {
-        let current = match &self.state {
-            ResidencyState::Vacant => None,
-            ResidencyState::Loading(loading) => Some(loading.instance.clone()),
-            ResidencyState::Ready(ready) if !self.queue.is_empty() => Some(ready.stopping(ModelReleaseReason::Replacement)),
-            ResidencyState::Ready(ready) => Some(ready.instance.clone()),
-            ResidencyState::Releasing(releasing) => Some(releasing.instance.clone()),
+        let project = |state: &ResidencyState<D::Resident>, queued: bool| -> Option<ModelInstance> {
+            match state {
+                ResidencyState::Vacant => None,
+                ResidencyState::Loading(loading) => Some(loading.instance.clone()),
+                ResidencyState::Ready(ready) if queued => Some(ready.stopping(ModelReleaseReason::Replacement)),
+                ResidencyState::Ready(ready) => Some(ready.instance.clone()),
+                ResidencyState::Releasing(releasing) => Some(releasing.instance.clone()),
+            }
         };
+        let mut current = self.states.values().filter_map(|state| {
+            let queued = Self::state_model_id(state).and_then(|model_id| self.queues.get(&model_id))
+                .is_some_and(|queue| !queue.is_empty());
+            project(state, queued)
+        }).collect::<Vec<_>>();
+        if let Some(instance) = project(&self.state, !self.queue.is_empty()) {
+            current.push(instance);
+        }
         ModelInstancesSnapshot {
             revision: self.revision,
             instances: self.terminals.iter().cloned().chain(current).collect(),
@@ -2165,6 +2192,26 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             code: failure.code().to_owned(),
             message: failure.message(),
             retryable: failure.retryable(),
+        }
+    }
+
+    fn shutdown_all(&mut self) {
+        let instances = self.states.keys().cloned().collect::<Vec<_>>();
+        for instance_id in instances {
+            self.activate_instance(&instance_id);
+            self.shutdown();
+            self.persist_active();
+        }
+        if !matches!(self.state, ResidencyState::Vacant) {
+            self.shutdown();
+        }
+        for (_, mut queue) in std::mem::take(&mut self.queues) {
+            while let Some(waiter) = queue.pop_front() {
+                let _ = waiter.reply.send(Err(owner_stopped()));
+            }
+        }
+        while let Some(waiter) = self.queue.pop_front() {
+            let _ = waiter.reply.send(Err(owner_stopped()));
         }
     }
 
