@@ -1,4 +1,4 @@
-//! Model residency: the singleton residency actor that owns instance identity, lifecycle,
+//! Model residency: the multi-instance residency actor that owns instance identity, lifecycle,
 //! leases, FIFO replacement, idle release, stop and retirement proof (integration spec §10).
 //!
 //! The actor is independent of what is resident. A [`ModelResidencyDriver`] loads, supervises
