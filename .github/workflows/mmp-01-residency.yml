@@ -1,0 +1,32 @@
+name: MMP-01 multi-instance residency validation
+
+on:
+  push:
+    branches:
+      - architecture/single-machine-multi-model
+    paths:
+      - "inference/service/server/**"
+      - ".github/workflows/mmp-01-residency.yml"
+  pull_request:
+    paths:
+      - "inference/service/server/**"
+      - ".github/workflows/mmp-01-residency.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  residency:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path inference/Cargo.toml --all -- --check
+      - name: Compile server crate
+        run: cargo check --manifest-path inference/Cargo.toml -p magnitude-service-server --locked
+      - name: Run server crate tests
+        run: cargo test --manifest-path inference/Cargo.toml -p magnitude-service-server --locked --no-fail-fast
