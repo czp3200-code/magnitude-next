@@ -709,6 +709,22 @@ mod tests {
         assert!(lock.try_share().is_some());
     }
 
+    /// The residency's shared DeviceShare outlives any one worker owner: the device remains
+    /// unavailable to exclusive jobs until the last worker releases its clone.
+    #[tokio::test]
+    async fn a_shared_device_hold_lives_until_its_last_worker_owner_releases_it() {
+        let lock = DeviceLock::default();
+        let share = Arc::new(lock.share().await);
+        let worker_a = Arc::clone(&share);
+        let worker_b = Arc::clone(&share);
+        drop(share);
+        assert!(lock.try_job().is_none());
+        drop(worker_a);
+        assert!(lock.try_job().is_none());
+        drop(worker_b);
+        assert!(lock.try_job().is_some());
+    }
+
     /// A share wanted while a job holds the device preempts it, and is granted once the job
     /// releases the device; a share taken while no job holds it preempts nothing.
     #[tokio::test]
