@@ -331,7 +331,7 @@ mod tests {
     /// its worker; nothing reloads, and the instance is supervised no more.
     #[tokio::test]
     async fn engine_unload_for_memory_pressure_releases_the_instance() {
-        let fixture = fixture();
+        let mut fixture = fixture();
         let worker = supervise(&fixture);
         fixture
             .inner
@@ -358,7 +358,7 @@ mod tests {
     /// exit and what it said of it. The end of an instance no longer supervised reports nothing.
     #[tokio::test]
     async fn worker_loss_fails_the_instance_once() {
-        let fixture = fixture();
+        let mut fixture = fixture();
         supervise(&fixture);
         let lost = || RequestError::WorkerLost {
             reason: "gone".to_owned(),
@@ -377,7 +377,7 @@ mod tests {
     /// observation remains available after A has terminalized.
     #[tokio::test]
     async fn two_instances_are_supervised_and_retired_independently() {
-        let fixture = fixture();
+        let mut fixture = fixture();
         let a = ModelInstanceId("instance-a".to_owned());
         let b = ModelInstanceId("instance-b".to_owned());
         let worker_a = Arc::new(ScriptedWorker::default());
