@@ -511,7 +511,7 @@ impl DeviceLock {
     /// [`Self::resident_idle`]`(None)` does; the idle period it ended is one the quiet period is
     /// judged by. Residency's alone to publish, before it hands out the lease.
     pub fn resident_leased(&self) {
-        if let Some(gap) = self.publish_idle(None) {
+        if let Some(gap) = self.publish_idle(BTreeMap::new()) {
             self.quiet.lock().expect("quiet lock").leased(gap);
         }
     }
@@ -766,6 +766,34 @@ mod tests {
         }
         fn release(&self) {}
         fn reprice(&self) {}
+    }
+
+    /// Several idle models are tracked independently, but a beside-measurement is admitted
+    /// only when exactly one resident share and its matching idle room remain. Leasing A must
+    /// not erase B's idle ownership.
+    #[tokio::test(start_paused = true)]
+    async fn multiple_idle_residents_do_not_cross_preempt_or_under_account_memory() {
+        let lock = DeviceLock::default();
+        let share_a = lock.try_share().unwrap();
+        let share_b = lock.try_share().unwrap();
+        let a = ModelInstanceId("idle-a".to_owned());
+        let b = ModelInstanceId("idle-b".to_owned());
+        lock.resident_idles(vec![
+            IdleResident { instance: a.clone(), room: Arc::new(Room) },
+            IdleResident { instance: b.clone(), room: Arc::new(Room) },
+        ]);
+        assert_eq!(lock.sharing.borrow().idle.len(), 2);
+        assert!(lock.try_beside().is_err(), "must not measure beside an arbitrary one of two resident shares");
+
+        lock.resident_leased_instance(&a);
+        assert!(!lock.sharing.borrow().idle.contains_key(&a));
+        assert!(lock.sharing.borrow().idle.contains_key(&b), "leasing A must preserve B's idle room");
+        drop(share_a);
+        tokio::time::advance(QUIET_FLOOR).await;
+        let job = lock.try_beside().expect("the sole remaining idle resident can be measured beside");
+        assert!(job.beside().is_some());
+        drop(job);
+        drop(share_b);
     }
 
     /// A request ending the model's idleness preempts the measurement beside it and is admitted
