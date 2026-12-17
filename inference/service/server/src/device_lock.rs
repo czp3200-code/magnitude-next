@@ -399,9 +399,12 @@ impl DeviceChanges {
                 () = changed(&mut self.requested) => return,
                 () = changed(&mut self.sharing) => {
                     let idle = self.sharing.borrow().idle.keys().cloned().collect::<BTreeSet<_>>();
-                    if !idle.is_empty() && idle != self.idle {
+                    if idle != self.idle {
+                        let became_idle = !idle.is_empty();
                         self.idle = idle;
-                        return;
+                        if became_idle {
+                            return;
+                        }
                     }
                 }
             }
