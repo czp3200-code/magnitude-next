@@ -1854,6 +1854,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             self.state = state;
             return;
         };
+        // Remove the idle room before asking the worker to release; a measurement must not race
+        // into the gap between the Ready transition and the release notification.
+        self.publish_idle();
         let stopping = ready.stopping(reason);
         if reason == ModelReleaseReason::UserStop || ready.resources.leases.is_empty() {
             let control = self.controller.start_worker_release(
@@ -2014,6 +2017,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             reason: ModelReleaseReason::Failure,
             allocation,
         };
+        self.publish_idle();
         let control = self
             .controller
             .start_worker_release(instance.id.clone(), worker, true);
