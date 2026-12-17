@@ -1117,7 +1117,22 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             .collect::<Vec<_>>();
         if readers.len() > 1 {
             let package = readers[0].1.clone();
-            let _ = reply.send(Err(InventoryError::Loaded(package.0)));
+            match loaded {
+                LoadedPackages::Keep => {
+                    let _ = reply.send(Err(InventoryError::Loaded(package.0)));
+                }
+                LoadedPackages::Stop => {
+                    let client = self.controller.client().clone();
+                    let instance_ids = readers.into_iter().map(|(instance_id, _)| instance_id).collect::<Vec<_>>();
+                    tokio::spawn(async move {
+                        let results = futures_util::future::join_all(
+                            instance_ids.into_iter().map(|instance_id| client.stop(instance_id)),
+                        ).await;
+                        let error = results.into_iter().find_map(|result| result.err());
+                        let _ = reply.send(error.map_or(Ok(()), Err));
+                    });
+                }
+            }
             return;
         }
         if let Some((instance_id, _)) = readers.into_iter().next() {
