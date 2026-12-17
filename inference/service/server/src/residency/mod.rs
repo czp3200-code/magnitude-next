@@ -782,6 +782,11 @@ pub trait ModelResidencyDriver: Clone + Send + Sync + 'static {
     /// queued) ended: the driver lets go of the device it held across the gaps between a release
     /// and the next load.
     fn demand_ended(&self);
+    /// Reserve a resident ID before starting its load, so a shared DeviceShare cannot hide a
+    /// second worker from device admission.
+    fn resident_instance_started(&self, _instance_id: &ModelInstanceId) {}
+    /// Release the resident ID only after its worker is proven retired, or the load never started.
+    fn resident_instance_retired(&self, _instance_id: &ModelInstanceId) {}
     /// The ready instance holding `resident` is idle (no lease holds it), or none is.
     fn resident_idle(&self, resident: Option<(&ModelInstanceId, &Self::Resident)>);
     /// All ready instances currently idle. Drivers that support concurrent residency override
@@ -822,6 +827,9 @@ pub struct ModelResidency<D: ModelResidencyDriver> {
     next_lease_token: u64,
     /// Every ready instance last published idle.
     idle: std::collections::BTreeSet<ModelInstanceId>,
+    /// Instance IDs whose workers may still own device resources. Kept through releasing and
+    /// retirement failure; shutdown deliberately leaves unproven IDs reserved in the driver.
+    resident_instances: std::collections::BTreeSet<ModelInstanceId>,
     /// Whether residency has demand for the device, as it last stood: its end is the driver's
     /// to act on ([`ModelResidencyDriver::demand_ended`]).
     demanded: bool,
@@ -846,6 +854,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             revision: initial_revision,
             next_lease_token: 1,
             idle: std::collections::BTreeSet::new(),
+            resident_instances: std::collections::BTreeSet::new(),
             demanded: false,
         }
     }
@@ -881,10 +890,15 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                     self.model_index.insert(model_id.clone(), instance_id.clone());
                 }
                 self.states.insert(instance_id, state);
-            } else if let Some(model_id) = model_id.as_ref()
-                && self.model_index.get(model_id) == Some(&instance_id)
-            {
-                self.model_index.remove(model_id);
+            } else {
+                if self.resident_instances.remove(&instance_id) {
+                    self.controller.resident_instance_retired(&instance_id);
+                }
+                if let Some(model_id) = model_id.as_ref()
+                    && self.model_index.get(model_id) == Some(&instance_id)
+                {
+                    self.model_index.remove(model_id);
+                }
             }
         }
         if let Some(model_id) = model_id {
@@ -1443,6 +1457,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
 
     fn start_loading(&mut self, first: AcquisitionWaiter<D::Resident>) {
         let instance_id = self.controller.next_instance_id();
+        if self.resident_instances.insert(instance_id.clone()) {
+            self.controller.resident_instance_started(&instance_id);
+        }
         let (sequence, gate) = load_sequence();
         let operation = match self
             .controller
@@ -1450,6 +1467,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         {
             Ok(operation) => operation,
             Err(error) => {
+                if self.resident_instances.remove(&instance_id) {
+                    self.controller.resident_instance_retired(&instance_id);
+                }
                 let _ = first.reply.send(Err(error));
                 self.start_next_queued();
                 return;
@@ -2230,7 +2250,13 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         for instance_id in instances {
             self.activate_instance(&instance_id);
             self.shutdown();
-            self.persist_active();
+            while let Some(waiter) = self.queue.pop_front() {
+                let _ = waiter.reply.send(Err(owner_stopped()));
+            }
+            // Do not publish retirement here: shutdown has not awaited worker-exit proof. The
+            // driver keeps these IDs reserved until the device lock itself is torn down.
+            self.active_instance = None;
+            self.active_model = None;
         }
         if !matches!(self.state, ResidencyState::Vacant) {
             self.shutdown();
