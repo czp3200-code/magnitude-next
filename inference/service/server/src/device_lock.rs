@@ -157,9 +157,9 @@ struct Sharing {
     idle: BTreeMap<ModelInstanceId, IdleResident>,
     /// Counts the idle model's changes: each preempts a measurement beside it.
     idleness: u64,
-    /// Since when the resident model is idle: its idle period's start, which republishing it
-    /// idle keeps.
-    idle_since: Option<Instant>,
+    /// Each idle instance keeps its own quiet-period start; another resident becoming idle
+    /// cannot inherit an older instance's idle time.
+    idle_since: BTreeMap<ModelInstanceId, Instant>,
     /// A job holds the device.
     job: bool,
 }
@@ -501,7 +501,7 @@ impl DeviceLock {
     pub fn resident_leased_instance(&self, instance_id: &ModelInstanceId) {
         let mut residents = self.sharing.borrow().idle.clone();
         if residents.remove(instance_id).is_some() {
-            if let Some(gap) = self.publish_idle(residents) {
+            for gap in self.publish_idle(residents) {
                 self.quiet.lock().expect("quiet lock").leased(gap);
             }
         }
@@ -511,25 +511,29 @@ impl DeviceLock {
     /// [`Self::resident_idle`]`(None)` does; the idle period it ended is one the quiet period is
     /// judged by. Residency's alone to publish, before it hands out the lease.
     pub fn resident_leased(&self) {
-        if let Some(gap) = self.publish_idle(BTreeMap::new()) {
+        for gap in self.publish_idle(BTreeMap::new()) {
             self.quiet.lock().expect("quiet lock").leased(gap);
         }
     }
 
     /// Publish the resident model's idleness: the idle period this ends, if any.
-    fn publish_idle(&self, residents: BTreeMap<ModelInstanceId, IdleResident>) -> Option<Duration> {
+    fn publish_idle(&self, residents: BTreeMap<ModelInstanceId, IdleResident>) -> Vec<Duration> {
         let now = Instant::now();
-        let mut ended = None;
+        let mut ended = Vec::new();
         self.sharing.send_modify(|sharing| {
-            match (!residents.is_empty(), sharing.idle_since) {
-                (true, None) => sharing.idle_since = Some(now),
-                (false, Some(since)) => {
-                    ended = Some(now - since);
-                    sharing.idle_since = None;
+            let previous = std::mem::replace(&mut sharing.idle, residents);
+            for instance_id in previous.keys() {
+                if !sharing.idle.contains_key(instance_id) {
+                    if let Some(since) = sharing.idle_since.remove(instance_id) {
+                        ended.push(now - since);
+                    }
                 }
-                (true, Some(_)) | (false, None) => {}
             }
-            sharing.idle = residents;
+            for instance_id in sharing.idle.keys() {
+                if !previous.contains_key(instance_id) {
+                    sharing.idle_since.insert(instance_id.clone(), now);
+                }
+            }
             sharing.idleness = sharing.idleness.wrapping_add(1);
         });
         ended
@@ -541,6 +545,30 @@ impl DeviceLock {
     pub async fn admit_request(&self) {
         // The sender lives as long as this lock.
         let _ = self.sharing.subscribe().wait_for(|sharing| !sharing.job).await;
+    }
+
+    /// A newly idle B cannot inherit A's older quiet period when both are tracked together.
+    #[tokio::test(start_paused = true)]
+    async fn each_idle_resident_keeps_its_own_quiet_period() {
+        let lock = DeviceLock::default();
+        let share_a = lock.try_share().unwrap();
+        let share_b = lock.try_share().unwrap();
+        let a = ModelInstanceId("quiet-a".to_owned());
+        let b = ModelInstanceId("quiet-b".to_owned());
+        lock.resident_idles(vec![IdleResident { instance: a.clone(), room: Arc::new(Room) }]);
+        tokio::time::advance(QUIET_FLOOR - Duration::from_secs(1)).await;
+        lock.resident_idles(vec![
+            IdleResident { instance: a.clone(), room: Arc::new(Room) },
+            IdleResident { instance: b.clone(), room: Arc::new(Room) },
+        ]);
+        lock.resident_idles(vec![IdleResident { instance: b.clone(), room: Arc::new(Room) }]);
+        drop(share_a);
+        assert!(matches!(lock.try_beside(), Err(Some(deadline)) if deadline > Instant::now()));
+        tokio::time::advance(QUIET_FLOOR - Duration::from_secs(1)).await;
+        assert!(lock.try_beside().is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(lock.try_beside().is_ok());
+        drop(share_b);
     }
 
     /// The device's changes from now on ([`DeviceChanges`]).
@@ -605,13 +633,13 @@ impl DeviceLock {
         let now = Instant::now();
         let mut taken = Err(None);
         self.sharing.send_if_modified(|sharing| {
-            if let (Some(idle), 1, false, 0, Some(since)) = (
-                (sharing.idle.len() == 1).then(|| sharing.idle.values().next()).flatten(),
-                sharing.shares,
-                sharing.job,
-                sharing.wanted_shares,
-                sharing.idle_since,
-            ) {
+            if sharing.idle.len() == 1
+                && sharing.shares == 1
+                && !sharing.job
+                && sharing.wanted_shares == 0
+            {
+                let idle = sharing.idle.values().next().expect("one idle resident");
+                let since = *sharing.idle_since.get(&idle.instance).expect("idle resident has a start time");
                 taken = match since + period {
                     quiet if quiet <= now => {
                         sharing.job = true;
