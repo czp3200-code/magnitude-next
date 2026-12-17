@@ -152,8 +152,9 @@ struct Sharing {
     /// Incremented each time a share begins waiting, so a single waiting share preempts a job
     /// once and a retirement retry sleeps between tries until another share arrives.
     wanted_epoch: u64,
-    /// All idle residents. A measurement may run beside one only when it is the sole
-    /// resident share; choosing one arbitrarily among several would under-account memory.
+    /// Every instance that may still own device resources, including loading and releasing ones.
+    residents: BTreeSet<ModelInstanceId>,
+    /// All idle residents. A measurement may run beside one only when it is the sole resident.
     idle: BTreeMap<ModelInstanceId, IdleResident>,
     /// Counts the idle model's changes: each preempts a measurement beside it.
     idleness: u64,
@@ -388,6 +389,8 @@ pub struct DeviceChanges {
     sharing: watch::Receiver<Sharing>,
     /// The load last seen idle.
     idle: BTreeSet<ModelInstanceId>,
+    /// All resident workers last seen owning device resources.
+    residents: BTreeSet<ModelInstanceId>,
 }
 
 impl DeviceChanges {
@@ -398,13 +401,17 @@ impl DeviceChanges {
                 () = changed(&mut self.released) => return,
                 () = changed(&mut self.requested) => return,
                 () = changed(&mut self.sharing) => {
-                    let idle = self.sharing.borrow().idle.keys().cloned().collect::<BTreeSet<_>>();
-                    if idle != self.idle {
-                        let became_idle = !idle.is_empty();
+                    let sharing = self.sharing.borrow();
+                    let idle = sharing.idle.keys().cloned().collect::<BTreeSet<_>>();
+                    let residents = sharing.residents.clone();
+                    let became_idle = !idle.is_empty() && idle != self.idle;
+                    let became_resident = !residents.is_empty() && residents != self.residents;
+                    if became_idle {
                         self.idle = idle;
-                        if became_idle {
-                            return;
-                        }
+                    }
+                    self.residents = residents;
+                    if became_idle || became_resident {
+                        return;
                     }
                 }
             }
@@ -489,7 +496,30 @@ impl DeviceLock {
     /// `None` on none starts. Residency's alone to publish; a lease ends the idleness by
     /// [`Self::resident_leased`] instead.
     pub fn resident_idle(&self, resident: Option<IdleResident>) {
+        if let Some(resident) = &resident {
+            self.resident_instance_started(resident.instance.clone());
+        }
         self.resident_idles(resident.into_iter().collect());
+    }
+
+    /// A loading, ready or releasing instance may own device resources. It remains in this set
+    /// until its worker is proven retired; a shared DeviceShare count alone cannot distinguish
+    /// multiple workers that share the same hold.
+    pub fn resident_instance_started(&self, instance_id: ModelInstanceId) {
+        self.sharing.send_modify(|sharing| {
+            if sharing.residents.insert(instance_id) {
+                sharing.idleness = sharing.idleness.wrapping_add(1);
+            }
+        });
+    }
+
+    /// Remove only an instance whose worker has been proven retired (or whose load never started).
+    pub fn resident_instance_retired(&self, instance_id: &ModelInstanceId) {
+        self.sharing.send_modify(|sharing| {
+            if sharing.residents.remove(instance_id) {
+                sharing.idleness = sharing.idleness.wrapping_add(1);
+            }
+        });
     }
 
     /// Publish every currently idle resident. Changes are atomic with respect to measurement
@@ -578,11 +608,13 @@ impl DeviceLock {
     pub fn changes(&self) -> DeviceChanges {
         let sharing = self.sharing.subscribe();
         let idle = sharing.borrow().idle.keys().cloned().collect();
+        let residents = sharing.borrow().residents.clone();
         DeviceChanges {
             released: self.released.subscribe(),
             requested: self.requested.subscribe(),
             sharing,
             idle,
+            residents,
         }
     }
 
@@ -636,7 +668,8 @@ impl DeviceLock {
         let now = Instant::now();
         let mut taken = Err(None);
         self.sharing.send_if_modified(|sharing| {
-            if sharing.idle.len() == 1
+            if sharing.residents.len() == 1
+                && sharing.idle.len() == 1
                 && sharing.shares == 1
                 && !sharing.job
                 && sharing.wanted_shares == 0
