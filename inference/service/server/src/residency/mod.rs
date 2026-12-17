@@ -4224,6 +4224,40 @@ mod tests {
     }
 
 
+    /// Removing packages used by two different residents retires both owners before the
+    /// package-release request is acknowledged.
+    #[tokio::test]
+    async fn package_release_stops_all_matching_instances() {
+        let (client, mut loads, _, actor) = test_residency(true);
+        let a = match client.acquire(test_target("model-a"), ResidencyAcquisition::Warm).await.unwrap() {
+            ResidencyGrant::Ready(instance) => instance.id,
+            ResidencyGrant::Lease(_) => panic!("warm acquisition returned a lease"),
+        };
+        loads.recv().await.expect("A load");
+        let b = match client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await.unwrap() {
+            ResidencyGrant::Ready(instance) => instance.id,
+            ResidencyGrant::Lease(_) => panic!("warm acquisition returned a lease"),
+        };
+        loads.recv().await.expect("B load");
+
+        client.release_packages(
+            vec![
+                ModelPackageId("hf:test/model-a/model-a.gguf".to_owned()),
+                ModelPackageId("hf:test/model-b/model-b.gguf".to_owned()),
+            ],
+            LoadedPackages::Stop,
+        ).await.expect("both package readers are retired");
+        let snapshot = client.snapshot().await.unwrap();
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == a && matches!(instance.lifecycle, ModelInstanceLifecycle::Stopped { .. })
+        }));
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == b && matches!(instance.lifecycle, ModelInstanceLifecycle::Stopped { .. })
+        }));
+        actor.abort();
+    }
+
+
     /// Package release is scoped to every matching instance, not whichever state happened to
     /// be active most recently. Removing A's package must leave B's worker and residency intact.
     #[tokio::test]
