@@ -12,6 +12,10 @@ on:
       - "inference/service/server/**"
       - ".github/workflows/mmp-01-residency.yml"
 
+concurrency:
+  group: mmp-01-residency-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
