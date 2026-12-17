@@ -4209,6 +4209,38 @@ mod tests {
     }
 
 
+    /// Package release is scoped to every matching instance, not whichever state happened to
+    /// be active most recently. Removing A's package must leave B's worker and residency intact.
+    #[tokio::test]
+    async fn package_release_routes_to_the_matching_instance_only() {
+        let (client, mut loads, _, actor) = test_residency(true);
+        let a = match client.acquire(test_target("model-a"), ResidencyAcquisition::Warm).await.unwrap() {
+            ResidencyGrant::Ready(instance) => instance.id,
+            ResidencyGrant::Lease(_) => panic!("warm acquisition returned a lease"),
+        };
+        loads.recv().await.expect("A load");
+        let b = match client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await.unwrap() {
+            ResidencyGrant::Ready(instance) => instance.id,
+            ResidencyGrant::Lease(_) => panic!("warm acquisition returned a lease"),
+        };
+        loads.recv().await.expect("B load");
+
+        client.release_packages(
+            vec![ModelPackageId("hf:test/model-a/model-a.gguf".to_owned())],
+            LoadedPackages::Stop,
+        ).await.expect("A package release");
+        let snapshot = client.snapshot().await.unwrap();
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == a && matches!(instance.lifecycle, ModelInstanceLifecycle::Stopped { .. })
+        }));
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == b && matches!(instance.lifecycle, ModelInstanceLifecycle::Ready { .. })
+        }));
+        client.stop(b).await.expect("B remains independently stoppable");
+        actor.abort();
+    }
+
+
     /// A and B own independent Loading and Ready states. Progress, completion and release events
     /// are routed by instance ID, so stopping A cannot replace or terminalize B.
     #[tokio::test]
