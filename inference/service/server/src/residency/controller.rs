@@ -1708,14 +1708,22 @@ impl ModelResidencyDriver for EngineResidency {
     }
 
     fn resident_idle(&self, resident: Option<(&ModelInstanceId, &ResidentEngine)>) {
-        self.environment.device.resident_idle(resident.map(|(instance, resident)| IdleResident {
-            instance: instance.clone(),
+        self.resident_idles(&resident.into_iter().collect::<Vec<_>>());
+    }
+
+    fn resident_idles(&self, residents: &[(&ModelInstanceId, &ResidentEngine)]) {
+        self.environment.device.resident_idles(residents.iter().map(|(instance, resident)| IdleResident {
+            instance: (*instance).clone(),
             room: Arc::new(resident.client.clone()),
-        }));
+        }).collect());
     }
 
     fn resident_leased(&self) {
         self.environment.device.resident_leased();
+    }
+
+    fn resident_leased_instance(&self, instance_id: &ModelInstanceId) {
+        self.environment.device.resident_leased_instance(instance_id);
     }
 }
 
