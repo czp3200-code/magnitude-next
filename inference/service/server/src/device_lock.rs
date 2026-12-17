@@ -878,6 +878,28 @@ mod tests {
         drop(share_b);
     }
 
+    /// A second worker sharing the same DeviceShare preempts a measurement that was beside A.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_resident_preempts_measurement_even_with_a_shared_device_hold() {
+        let lock = DeviceLock::default();
+        let _shared_hold = lock.try_share().unwrap();
+        let a = ModelInstanceId("preempt-a".to_owned());
+        let b = ModelInstanceId("preempt-b".to_owned());
+        lock.resident_instance_started(a.clone());
+        lock.resident_idles(vec![IdleResident { instance: a.clone(), room: Arc::new(Room) }]);
+        let mut job = lock.measurement().await;
+        assert!(job.beside().is_some());
+
+        lock.resident_instance_started(b.clone());
+        job.preempted().await;
+        drop(job);
+        lock.resident_idles(vec![
+            IdleResident { instance: a, room: Arc::new(Room) },
+            IdleResident { instance: b, room: Arc::new(Room) },
+        ]);
+        assert!(lock.try_beside().is_err(), "a shared hold cannot hide the second resident");
+    }
+
     /// Several idle models are tracked independently, but a beside-measurement is admitted
     /// only when exactly one resident share and its matching idle room remain. Leasing A must
     /// not erase B's idle ownership.
