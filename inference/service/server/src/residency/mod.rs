@@ -992,7 +992,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             self.idle_expired();
             self.persist_active();
         }
-        if matches!(self.state, ResidencyState::Ready(ready) if ready.idle_deadline.is_some_and(|deadline| deadline <= now)) {
+        if matches!(&self.state, ResidencyState::Ready(ready) if ready.idle_deadline.is_some_and(|deadline| deadline <= now)) {
             self.idle_expired();
             self.persist_active();
         }
