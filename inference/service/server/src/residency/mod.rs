@@ -1086,6 +1086,10 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         loaded: LoadedPackages,
         reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
     ) {
+        if let Some(failure) = self.retirement_failure() {
+            let _ = reply.send(Err(Self::inventory_failure(failure)));
+            return;
+        }
         let reads = |state: &ResidencyState<D::Resident>| -> Option<ModelPackageId> {
             match state {
                 ResidencyState::Loading(loading) => {
