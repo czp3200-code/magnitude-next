@@ -935,10 +935,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     /// Serve the actor until its client and every load completion are gone.
     pub async fn run(mut self, mut inbox: ResidencyInbox<D::Resident>) {
         loop {
-            let idle_deadline = match &self.state {
-                ResidencyState::Ready(ready) => ready.idle_deadline,
-                _ => None,
-            };
+            let idle_deadline = self.next_idle_deadline();
             let idle = async move {
                 match idle_deadline {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -953,13 +950,39 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
                 },
                 () = idle => {}
             }
-            self.idle_expired();
+            self.idle_expired_all();
             self.publish_idle();
             self.publish_demand();
         }
-        self.shutdown();
+        self.shutdown_all();
         self.publish_idle();
         self.publish_demand();
+    }
+
+    fn next_idle_deadline(&self) -> Option<tokio::time::Instant> {
+        self.states.values().chain(std::iter::once(&self.state)).filter_map(|state| {
+            match state {
+                ResidencyState::Ready(ready) => ready.idle_deadline,
+                _ => None,
+            }
+        }).min()
+    }
+
+    fn idle_expired_all(&mut self) {
+        let now = tokio::time::Instant::now();
+        let expired = self.states.iter().filter_map(|(id, state)| {
+            matches!(state, ResidencyState::Ready(ready) if ready.idle_deadline.is_some_and(|deadline| deadline <= now))
+                .then(|| id.clone())
+        }).collect::<Vec<_>>();
+        for instance_id in expired {
+            self.activate_instance(&instance_id);
+            self.idle_expired();
+            self.persist_active();
+        }
+        if matches!(self.state, ResidencyState::Ready(ready) if ready.idle_deadline.is_some_and(|deadline| deadline <= now)) {
+            self.idle_expired();
+            self.persist_active();
+        }
     }
 
     /// Tell the driver once residency's demand for the device ends: a load takes the device as
@@ -974,30 +997,112 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
 
     fn handle(&mut self, command: ResidencyCommand<D::Resident>) {
         match command {
-            ResidencyCommand::Acquire(waiter) => self.acquire(waiter),
+            ResidencyCommand::Acquire(waiter) => {
+                self.activate_model(&waiter.target.model_id);
+                self.acquire(waiter);
+                self.persist_active();
+            }
             ResidencyCommand::AcquisitionCancelled => {
-                self.reconcile_loading();
-                self.reconcile_waiters();
+                let models = self.states.values().filter_map(Self::state_model_id)
+                    .chain(self.active_model.iter().cloned())
+                    .collect::<std::collections::BTreeSet<_>>();
+                for model_id in models {
+                    self.activate_model(&model_id);
+                    self.reconcile_loading();
+                    self.reconcile_waiters();
+                    self.persist_active();
+                }
             }
             ResidencyCommand::Lease { instance_id, reply } => {
+                self.activate_instance(&instance_id);
                 let result = self.lease_exact(&instance_id);
                 let _ = reply.send(result);
+                self.persist_active();
             }
-            ResidencyCommand::Stop { instance_id, reply } => self.stop(instance_id, reply),
+            ResidencyCommand::Stop { instance_id, reply } => {
+                self.activate_instance(&instance_id);
+                self.stop(instance_id, reply);
+                self.persist_active();
+            }
             ResidencyCommand::ReleaseIdleModel { model_id, reply } => {
+                self.activate_model(&model_id);
                 self.release_idle_model(model_id, reply);
+                self.persist_active();
             }
             ResidencyCommand::Snapshot { reply } => {
+                self.persist_active();
                 let _ = reply.send(self.snapshot());
             }
             ResidencyCommand::ReleasePackages { package_ids, loaded, reply } => {
-                self.release_packages(&package_ids, loaded, reply);
+                self.release_packages_any(&package_ids, loaded, reply);
             }
-            ResidencyCommand::LoadFinished {
-                instance_id,
-                result,
-            } => self.load_finished(instance_id, result),
-            ResidencyCommand::Notification(notification) => self.notify(notification),
+            ResidencyCommand::LoadFinished { instance_id, result } => {
+                self.activate_instance(&instance_id);
+                self.load_finished(instance_id, result);
+                self.persist_active();
+            }
+            ResidencyCommand::Notification(notification) => {
+                let instance_id = Self::notification_instance_id(&notification).clone();
+                self.activate_instance(&instance_id);
+                self.notify(notification);
+                self.persist_active();
+            }
+        }
+    }
+
+    fn notification_instance_id(notification: &ResidencyNotification) -> &ModelInstanceId {
+        match notification {
+            ResidencyNotification::LoadWorkerStarted { instance_id, .. }
+            | ResidencyNotification::LoadProgress { instance_id, .. }
+            | ResidencyNotification::LoadingStopCompleted { instance_id }
+            | ResidencyNotification::LeaseReleased { instance_id, .. }
+            | ResidencyNotification::ReleaseFinished { instance_id, .. }
+            | ResidencyNotification::WorkerFailed { instance_id, .. }
+            | ResidencyNotification::ReleaseRequested { instance_id, .. }
+            | ResidencyNotification::LoadConfigurationUpdated { instance_id, .. }
+            | ResidencyNotification::AllocationObserved { instance_id, .. } => instance_id,
+        }
+    }
+
+    fn release_packages_any(
+        &mut self,
+        package_ids: &[ModelPackageId],
+        loaded: LoadedPackages,
+        reply: tokio::sync::oneshot::Sender<Result<(), InventoryError>>,
+    ) {
+        let reads = |state: &ResidencyState<D::Resident>| -> Option<ModelPackageId> {
+            match state {
+                ResidencyState::Loading(loading) => {
+                    let packages = loading.configuration.bundle.package_ids();
+                    package_ids.iter().find(|package_id| packages.contains(package_id)).cloned()
+                }
+                ResidencyState::Ready(ready) => {
+                    package_ids.iter().find(|package_id| ready.resources.package_ids.contains(package_id)).cloned()
+                }
+                ResidencyState::Vacant | ResidencyState::Releasing(_) => None,
+            }
+        };
+        let readers = self.states.iter().filter_map(|(id, state)| reads(state).map(|package| (id.clone(), package)))
+            .collect::<Vec<_>>();
+        if readers.len() > 1 {
+            let package = readers[0].1.clone();
+            let _ = reply.send(Err(InventoryError::Loaded(package.0)));
+            return;
+        }
+        if let Some((instance_id, _)) = readers.into_iter().next() {
+            self.activate_instance(&instance_id);
+            self.release_packages_active(package_ids, loaded, reply);
+            self.persist_active();
+            return;
+        }
+        if let Some(instance_id) = Self::state_instance_id(&self.state)
+            && reads(&self.state).is_some()
+        {
+            self.release_packages_active(package_ids, loaded, reply);
+            self.persist_active();
+            let _ = instance_id;
+        } else {
+            let _ = reply.send(Ok(()));
         }
     }
 
@@ -1258,7 +1363,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         }
     }
 
-    fn release_packages(
+    fn release_packages_active(
         &mut self,
         package_ids: &[ModelPackageId],
         loaded: LoadedPackages,
