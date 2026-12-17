@@ -1880,6 +1880,9 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             });
         }
         self.publish_current();
+        // Stop measuring beside this instance as soon as it leaves Ready, before its worker
+        // retirement finishes. Its resident ID remains reserved until proof arrives.
+        self.publish_idle();
     }
 
     fn lease_released(&mut self, instance_id: ModelInstanceId, token: u64) {
@@ -2022,6 +2025,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             stop_replies: Vec::new(),
         });
         self.publish_current();
+        self.publish_idle();
     }
 
     fn release_requested(&mut self, instance_id: ModelInstanceId, reason: ModelReleaseReason) {
