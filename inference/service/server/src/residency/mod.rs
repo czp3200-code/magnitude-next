@@ -4146,6 +4146,59 @@ mod tests {
     }
 
 
+    /// Two ready instances can be Releasing at once. A failed retirement for either worker
+    /// retains that instance's resources and never deletes or advances the other instance.
+    #[tokio::test]
+    async fn two_ready_instances_can_release_independently_and_retry_retirement() {
+        let (client, mut loads, workers, actor) = test_residency(true);
+        let a = match client.acquire(test_target("model-a"), ResidencyAcquisition::Warm).await.unwrap() {
+            ResidencyGrant::Ready(instance) => instance.id,
+            ResidencyGrant::Lease(_) => panic!("warm acquisition returned a lease"),
+        };
+        loads.recv().await.expect("A load");
+        let b = match client.acquire(test_target("model-b"), ResidencyAcquisition::Warm).await.unwrap() {
+            ResidencyGrant::Ready(instance) => instance.id,
+            ResidencyGrant::Lease(_) => panic!("warm acquisition returned a lease"),
+        };
+        loads.recv().await.expect("B load");
+        let workers = workers.lock().expect("test workers lock");
+        assert_eq!(workers.len(), 2);
+        workers[0].fail_retirement.store(true, Ordering::Release);
+        workers[1].fail_retirement.store(true, Ordering::Release);
+        drop(workers);
+
+        assert!(matches!(
+            client.stop(a.clone()).await,
+            Err(InventoryError::ModelOperation { code, .. }) if code == "worker_retirement_failed"
+        ));
+        assert!(matches!(
+            client.stop(b.clone()).await,
+            Err(InventoryError::ModelOperation { code, .. }) if code == "worker_retirement_failed"
+        ));
+        let snapshot = client.snapshot().await.unwrap();
+        assert_eq!(snapshot.instances.len(), 2);
+        assert!(snapshot.instances.iter().all(|instance| {
+            matches!(instance.lifecycle, ModelInstanceLifecycle::Stopping { .. })
+        }));
+        assert!(snapshot.instances.iter().any(|instance| instance.id == a));
+        assert!(snapshot.instances.iter().any(|instance| instance.id == b));
+
+        for worker in workers.iter() {
+            worker.fail_retirement.store(false, Ordering::Release);
+        }
+        client.stop(a.clone()).await.expect("A retirement retry");
+        let snapshot = client.snapshot().await.unwrap();
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == a && matches!(instance.lifecycle, ModelInstanceLifecycle::Stopped { .. })
+        }));
+        assert!(snapshot.instances.iter().any(|instance| {
+            instance.id == b && matches!(instance.lifecycle, ModelInstanceLifecycle::Stopping { .. })
+        }));
+        client.stop(b.clone()).await.expect("B retirement retry");
+        actor.abort();
+    }
+
+
     /// A and B own independent Loading and Ready states. Progress, completion and release events
     /// are routed by instance ID, so stopping A cannot replace or terminalize B.
     #[tokio::test]
