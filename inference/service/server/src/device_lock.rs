@@ -22,7 +22,7 @@
 //! each measurement in a row that a request preempted. A job started in every short idle gap
 //! would be killed by the next request each time, and keep the machine busy for nothing.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -152,7 +152,9 @@ struct Sharing {
     /// Incremented each time a share begins waiting, so a single waiting share preempts a job
     /// once and a retirement retry sleeps between tries until another share arrives.
     wanted_epoch: u64,
-    idle: Option<IdleResident>,
+    /// All idle residents. A measurement may run beside one only when it is the sole
+    /// resident share; choosing one arbitrarily among several would under-account memory.
+    idle: BTreeMap<ModelInstanceId, IdleResident>,
     /// Counts the idle model's changes: each preempts a measurement beside it.
     idleness: u64,
     /// Since when the resident model is idle: its idle period's start, which republishing it
@@ -385,7 +387,7 @@ pub struct DeviceChanges {
     requested: watch::Receiver<u64>,
     sharing: watch::Receiver<Sharing>,
     /// The load last seen idle.
-    idle: Option<ModelInstanceId>,
+    idle: BTreeSet<ModelInstanceId>,
 }
 
 impl DeviceChanges {
@@ -396,8 +398,8 @@ impl DeviceChanges {
                 () = changed(&mut self.released) => return,
                 () = changed(&mut self.requested) => return,
                 () = changed(&mut self.sharing) => {
-                    let idle = self.sharing.borrow().idle.as_ref().map(|idle| idle.instance.clone());
-                    if idle.is_some() && idle != self.idle {
+                    let idle = self.sharing.borrow().idle.keys().cloned().collect::<BTreeSet<_>>();
+                    if !idle.is_empty() && idle != self.idle {
                         self.idle = idle;
                         return;
                     }
@@ -484,7 +486,25 @@ impl DeviceLock {
     /// `None` on none starts. Residency's alone to publish; a lease ends the idleness by
     /// [`Self::resident_leased`] instead.
     pub fn resident_idle(&self, resident: Option<IdleResident>) {
-        self.publish_idle(resident);
+        self.resident_idles(resident.into_iter().collect());
+    }
+
+    /// Publish every currently idle resident. Changes are atomic with respect to measurement
+    /// admission, and every instance remains independently addressable for preemption.
+    pub fn resident_idles(&self, residents: Vec<IdleResident>) {
+        let residents = residents.into_iter().map(|resident| (resident.instance.clone(), resident)).collect();
+        self.publish_idle(residents);
+    }
+
+    /// One instance was leased: remove only that resident from the idle set. Other idle models
+    /// remain published and cannot be accidentally made available or preempted as this one.
+    pub fn resident_leased_instance(&self, instance_id: &ModelInstanceId) {
+        let mut residents = self.sharing.borrow().idle.clone();
+        if residents.remove(instance_id).is_some() {
+            if let Some(gap) = self.publish_idle(residents) {
+                self.quiet.lock().expect("quiet lock").leased(gap);
+            }
+        }
     }
 
     /// The idle resident model was leased for a request, which ends its idleness as
@@ -497,19 +517,19 @@ impl DeviceLock {
     }
 
     /// Publish the resident model's idleness: the idle period this ends, if any.
-    fn publish_idle(&self, resident: Option<IdleResident>) -> Option<Duration> {
+    fn publish_idle(&self, residents: BTreeMap<ModelInstanceId, IdleResident>) -> Option<Duration> {
         let now = Instant::now();
         let mut ended = None;
         self.sharing.send_modify(|sharing| {
-            match (&resident, sharing.idle_since) {
-                (Some(_), None) => sharing.idle_since = Some(now),
-                (None, Some(since)) => {
+            match (!residents.is_empty(), sharing.idle_since) {
+                (true, None) => sharing.idle_since = Some(now),
+                (false, Some(since)) => {
                     ended = Some(now - since);
                     sharing.idle_since = None;
                 }
-                (Some(_), Some(_)) | (None, None) => {}
+                (true, Some(_)) | (false, None) => {}
             }
-            sharing.idle = resident;
+            sharing.idle = residents;
             sharing.idleness = sharing.idleness.wrapping_add(1);
         });
         ended
@@ -526,7 +546,7 @@ impl DeviceLock {
     /// The device's changes from now on ([`DeviceChanges`]).
     pub fn changes(&self) -> DeviceChanges {
         let sharing = self.sharing.subscribe();
-        let idle = sharing.borrow().idle.as_ref().map(|idle| idle.instance.clone());
+        let idle = sharing.borrow().idle.keys().cloned().collect();
         DeviceChanges {
             released: self.released.subscribe(),
             requested: self.requested.subscribe(),
@@ -586,7 +606,7 @@ impl DeviceLock {
         let mut taken = Err(None);
         self.sharing.send_if_modified(|sharing| {
             if let (Some(idle), 1, false, 0, Some(since)) = (
-                &sharing.idle,
+                (sharing.idle.len() == 1).then(|| sharing.idle.values().next()).flatten(),
                 sharing.shares,
                 sharing.job,
                 sharing.wanted_shares,
