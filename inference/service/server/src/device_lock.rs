@@ -497,9 +497,20 @@ impl DeviceLock {
     /// [`Self::resident_leased`] instead.
     pub fn resident_idle(&self, resident: Option<IdleResident>) {
         if let Some(resident) = &resident {
-            self.resident_instance_started(resident.instance.clone());
+            self.resident_instances(vec![resident.instance.clone()]);
         }
         self.resident_idles(resident.into_iter().collect());
+    }
+
+    /// Compatibility publication for a single-resident caller.
+    pub fn resident_instances(&self, instances: Vec<ModelInstanceId>) {
+        let instances = instances.into_iter().collect::<BTreeSet<_>>();
+        self.sharing.send_modify(|sharing| {
+            if sharing.residents != instances {
+                sharing.residents = instances;
+                sharing.idleness = sharing.idleness.wrapping_add(1);
+            }
+        });
     }
 
     /// A loading, ready or releasing instance may own device resources. It remains in this set
@@ -578,30 +589,6 @@ impl DeviceLock {
     pub async fn admit_request(&self) {
         // The sender lives as long as this lock.
         let _ = self.sharing.subscribe().wait_for(|sharing| !sharing.job).await;
-    }
-
-    /// A newly idle B cannot inherit A's older quiet period when both are tracked together.
-    #[tokio::test(start_paused = true)]
-    async fn each_idle_resident_keeps_its_own_quiet_period() {
-        let lock = DeviceLock::default();
-        let share_a = lock.try_share().unwrap();
-        let share_b = lock.try_share().unwrap();
-        let a = ModelInstanceId("quiet-a".to_owned());
-        let b = ModelInstanceId("quiet-b".to_owned());
-        lock.resident_idles(vec![IdleResident { instance: a.clone(), room: Arc::new(Room) }]);
-        tokio::time::advance(QUIET_FLOOR - Duration::from_secs(1)).await;
-        lock.resident_idles(vec![
-            IdleResident { instance: a.clone(), room: Arc::new(Room) },
-            IdleResident { instance: b.clone(), room: Arc::new(Room) },
-        ]);
-        lock.resident_idles(vec![IdleResident { instance: b.clone(), room: Arc::new(Room) }]);
-        drop(share_a);
-        assert!(matches!(lock.try_beside(), Err(Some(deadline)) if deadline > Instant::now()));
-        tokio::time::advance(QUIET_FLOOR - Duration::from_secs(1)).await;
-        assert!(lock.try_beside().is_err());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(lock.try_beside().is_ok());
-        drop(share_b);
     }
 
     /// The device's changes from now on ([`DeviceChanges`]).
@@ -848,6 +835,33 @@ mod tests {
         fn reprice(&self) {}
     }
 
+    /// A newly idle B cannot inherit A's older quiet period when both are tracked together.
+    #[tokio::test(start_paused = true)]
+    async fn each_idle_resident_keeps_its_own_quiet_period() {
+        let lock = DeviceLock::default();
+        let share_a = lock.try_share().unwrap();
+        let share_b = lock.try_share().unwrap();
+        let a = ModelInstanceId("quiet-a".to_owned());
+        let b = ModelInstanceId("quiet-b".to_owned());
+        lock.resident_instance_started(a.clone());
+        lock.resident_idles(vec![IdleResident { instance: a.clone(), room: Arc::new(Room) }]);
+        tokio::time::advance(QUIET_FLOOR - Duration::from_secs(1)).await;
+        lock.resident_instance_started(b.clone());
+        lock.resident_idles(vec![
+            IdleResident { instance: a.clone(), room: Arc::new(Room) },
+            IdleResident { instance: b.clone(), room: Arc::new(Room) },
+        ]);
+        lock.resident_idles(vec![IdleResident { instance: b.clone(), room: Arc::new(Room) }]);
+        lock.resident_instance_retired(&a);
+        drop(share_a);
+        assert!(matches!(lock.try_beside(), Err(Some(deadline)) if deadline > Instant::now()));
+        tokio::time::advance(QUIET_FLOOR - Duration::from_secs(1)).await;
+        assert!(lock.try_beside().is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(lock.try_beside().is_ok());
+        drop(share_b);
+    }
+
     /// Several idle models are tracked independently, but a beside-measurement is admitted
     /// only when exactly one resident share and its matching idle room remain. Leasing A must
     /// not erase B's idle ownership.
@@ -858,6 +872,8 @@ mod tests {
         let share_b = lock.try_share().unwrap();
         let a = ModelInstanceId("idle-a".to_owned());
         let b = ModelInstanceId("idle-b".to_owned());
+        lock.resident_instance_started(a.clone());
+        lock.resident_instance_started(b.clone());
         lock.resident_idles(vec![
             IdleResident { instance: a.clone(), room: Arc::new(Room) },
             IdleResident { instance: b.clone(), room: Arc::new(Room) },
@@ -869,8 +885,11 @@ mod tests {
         assert!(!lock.sharing.borrow().idle.contains_key(&a));
         assert!(lock.sharing.borrow().idle.contains_key(&b), "leasing A must preserve B's idle room");
         drop(share_a);
-        tokio::time::advance(QUIET_FLOOR).await;
-        let job = lock.try_beside().expect("the sole remaining idle resident can be measured beside");
+        assert!(lock.try_beside().is_err(), "A still owns resources until its worker retires");
+        lock.resident_instance_retired(&a);
+        let quiet = lock.quiet.lock().expect("quiet lock").period();
+        tokio::time::advance(quiet).await;
+        let job = lock.try_beside().expect("the sole remaining resident and idle room are B");
         assert!(job.beside().is_some());
         drop(job);
         drop(share_b);
@@ -933,6 +952,7 @@ mod tests {
         let waited = tokio::time::timeout(Duration::from_millis(20), changes.changed()).await;
         assert!(waited.is_err(), "a request's lease and its end are no change");
         lock.resident_idle(None);
+        lock.resident_instance_retired(&ModelInstanceId("first".to_owned()));
         // The same room, as an allocator may hand a later load the last one's address.
         lock.resident_idle(idle("second", room));
         changes.changed().await;
