@@ -2377,6 +2377,7 @@ mod tests {
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum Published {
         Idle(TestResident),
+        IdleSet(Vec<TestResident>),
         /// A request's lease ended the idleness.
         Leased,
         /// The idleness ended otherwise: no idle instance is ready.
@@ -2558,6 +2559,15 @@ mod tests {
                 Some((_, resident)) => Published::Idle(resident.clone()),
                 None => Published::Gone,
             });
+        }
+
+        fn resident_idles(&self, residents: &[(&ModelInstanceId, &TestResident)]) {
+            let published = match residents {
+                [] => Published::Gone,
+                [(_, resident)] => Published::Idle((*resident).clone()),
+                _ => Published::IdleSet(residents.iter().map(|(_, resident)| (*resident).clone()).collect()),
+            };
+            self.idles.lock().unwrap().push(published);
         }
 
         fn resident_leased(&self) {
@@ -4203,7 +4213,7 @@ mod tests {
     /// are routed by instance ID, so stopping A cannot replace or terminalize B.
     #[tokio::test]
     async fn two_models_load_ready_and_release_independently() {
-        let (client, mut loads, _, actor) = test_residency(false);
+        let (client, mut loads, idles, actor) = test_residency(false);
         let acquire = |model: &'static str| {
             let client = client.clone();
             tokio::spawn(async move {
@@ -4258,6 +4268,9 @@ mod tests {
         assert!(snapshot.instances.iter().all(|instance| {
             matches!(instance.lifecycle, ModelInstanceLifecycle::Ready { .. })
         }));
+        assert!(idles.lock().unwrap().iter().any(|published| {
+            matches!(published, Published::IdleSet(residents) if residents.len() == 2)
+        }), "the driver receives both idle residents together");
 
         client.stop(a_id.clone()).await.expect("A releases independently");
         let snapshot = client.snapshot().await.unwrap();
@@ -4269,6 +4282,9 @@ mod tests {
             instance.id == b_id
                 && matches!(instance.lifecycle, ModelInstanceLifecycle::Ready { .. })
         }));
+        assert!(idles.lock().unwrap().iter().any(|published| {
+            matches!(published, Published::Idle(resident) if resident == "model-b")
+        }), "releasing A preserves B as the sole idle resident");
         client.stop(b_id).await.expect("B releases independently");
         actor.abort();
     }
