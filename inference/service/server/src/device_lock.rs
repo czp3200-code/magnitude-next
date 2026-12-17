@@ -506,8 +506,17 @@ impl DeviceLock {
     pub fn resident_instances(&self, instances: Vec<ModelInstanceId>) {
         let instances = instances.into_iter().collect::<BTreeSet<_>>();
         self.sharing.send_modify(|sharing| {
-            if sharing.residents != instances {
-                sharing.residents = instances;
+            let mut changed = sharing.residents != instances;
+            if changed {
+                sharing.residents = instances.clone();
+            }
+            let previous = sharing.idle.len();
+            sharing.idle.retain(|instance_id, _| instances.contains(instance_id));
+            if sharing.idle.len() != previous {
+                sharing.idle_since.retain(|instance_id, _| instances.contains(instance_id));
+                changed = true;
+            }
+            if changed {
                 sharing.idleness = sharing.idleness.wrapping_add(1);
             }
         });
@@ -527,7 +536,12 @@ impl DeviceLock {
     /// Remove only an instance whose worker has been proven retired (or whose load never started).
     pub fn resident_instance_retired(&self, instance_id: &ModelInstanceId) {
         self.sharing.send_modify(|sharing| {
-            if sharing.residents.remove(instance_id) {
+            let mut changed = sharing.residents.remove(instance_id);
+            if sharing.idle.remove(instance_id).is_some() {
+                sharing.idle_since.remove(instance_id);
+                changed = true;
+            }
+            if changed {
                 sharing.idleness = sharing.idleness.wrapping_add(1);
             }
         });
@@ -661,15 +675,17 @@ impl DeviceLock {
                 && !sharing.job
                 && sharing.wanted_shares == 0
             {
-                let idle = sharing.idle.values().next().expect("one idle resident");
-                let since = *sharing.idle_since.get(&idle.instance).expect("idle resident has a start time");
-                taken = match since + period {
-                    quiet if quiet <= now => {
-                        sharing.job = true;
-                        Ok((Arc::clone(&idle.room), sharing.idleness))
-                    }
-                    quiet => Err(Some(quiet)),
-                };
+                let (instance_id, idle) = sharing.idle.iter().next().expect("one idle resident");
+                if sharing.residents.contains(instance_id) {
+                    let since = *sharing.idle_since.get(instance_id).expect("idle resident has a start time");
+                    taken = match since + period {
+                        quiet if quiet <= now => {
+                            sharing.job = true;
+                            Ok((Arc::clone(&idle.room), sharing.idleness))
+                        }
+                        quiet => Err(Some(quiet)),
+                    };
+                }
             }
             taken.is_ok()
         });
