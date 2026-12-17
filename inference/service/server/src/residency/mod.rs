@@ -1302,7 +1302,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
         // The instance stops being idle before the lease is handed out, so nothing measured
         // beside it starts once its holder could be served.
         if self.idle.take().is_some() {
-            self.controller.resident_leased();
+            self.controller.resident_leased_instance(&ready.instance.id);
         }
         ready.resources.leases.insert(token);
         ready.idle_deadline = None;
