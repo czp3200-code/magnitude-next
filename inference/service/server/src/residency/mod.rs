@@ -1020,6 +1020,7 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
             }
             ResidencyCommand::AcquisitionCancelled => {
                 let models = self.states.values().filter_map(Self::state_model_id)
+                    .chain(self.queues.keys().cloned())
                     .chain(self.active_model.iter().cloned())
                     .collect::<std::collections::BTreeSet<_>>();
                 for model_id in models {
