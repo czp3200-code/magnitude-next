@@ -40,6 +40,7 @@ use magnitude_service_contracts::models::{
 use magnitude_service_contracts::{
     DeviceSelectionMode, ExecutionBackend, HardwareDeviceController, HardwareDeviceSelection,
     HardwareInterconnect, HardwareProvider, HardwareSnapshot, HuggingFaceCredential,
+    MonitorHost, MonitorProvider, MonitorRequests, MonitorSnapshot,
     HuggingFaceModelCatalog, HuggingFaceModelSearchRequest, HuggingFaceModelSearchResults,
     HuggingFaceRepositoryCheck, HuggingFaceRepositoryCheckRequest, HuggingFaceRepositoryRequest,
     HuggingFaceRepositorySnapshot, InventoryError, ModelStoreController, ModelStoreLocation,
@@ -90,6 +91,8 @@ pub struct AppState {
     model_downloads: Option<Arc<dyn ModelDownloads>>,
     model_candidates: Option<Arc<dyn ModelCandidates>>,
     hardware: Option<Arc<dyn HardwareProvider>>,
+    monitor: Option<Arc<dyn MonitorProvider>>,
+    metrics: Arc<RequestMetrics>,
     hardware_devices: Option<Arc<dyn HardwareDeviceController>>,
     model_store: Option<Arc<dyn ModelStoreController>>,
     hugging_face_catalog: Option<Arc<dyn HuggingFaceModelCatalog>>,
@@ -219,6 +222,8 @@ impl AppState {
             model_downloads: None,
             model_candidates: None,
             hardware: None,
+            monitor: None,
+            metrics: Arc::new(RequestMetrics::default()),
             hardware_devices: None,
             model_store: None,
             hugging_face_catalog: None,
@@ -257,6 +262,11 @@ impl AppState {
 
     pub fn with_hardware(mut self, hardware: Arc<dyn HardwareProvider>) -> Self {
         self.hardware = Some(hardware);
+        self
+    }
+
+    pub fn with_monitor(mut self, monitor: Arc<dyn MonitorProvider>) -> Self {
+        self.monitor = Some(monitor);
         self
     }
 
@@ -307,6 +317,7 @@ impl AppState {
 pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
     let mut management = Router::new()
         .route("/api/v1/hardware", get(hardware))
+        .route("/api/v1/monitor", get(monitor))
         .route(
             "/api/v1/hardware/devices",
             get(get_hardware_devices).put(set_hardware_devices),
@@ -400,11 +411,13 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         inference = inference.route_layer(middleware::from_fn_with_state(capability, authorize));
     }
 
+    let metrics = state.metrics.clone();
     Router::new()
         .route("/health", get(health))
         .with_state(state)
         .merge(management)
         .merge(inference)
+        .layer(middleware::from_fn_with_state(metrics, count_request))
         .layer(DefaultBodyLimit::max(magnitude_serving::MAX_HTTP_BODY_BYTES))
 }
 
@@ -905,6 +918,75 @@ async fn hardware(State(state): State<AppState>) -> Result<Json<HardwareSnapshot
         .await
         .map(Json)
         .map_err(ApiError::from_inventory)
+}
+
+/// HTTP request counters for the monitor endpoint: totals, 5xx errors,
+/// in-flight, and latency sum/max since process start.
+#[derive(Default)]
+pub struct RequestMetrics {
+    total: AtomicU64,
+    errors: AtomicU64,
+    in_flight: AtomicU64,
+    latency_ms_sum: AtomicU64,
+    latency_ms_max: AtomicU64,
+}
+
+impl RequestMetrics {
+    fn snapshot(&self) -> MonitorRequests {
+        let total = self.total.load(Ordering::Relaxed);
+        MonitorRequests {
+            total,
+            errors: self.errors.load(Ordering::Relaxed),
+            in_flight: self.in_flight.load(Ordering::Relaxed),
+            avg_latency_ms: (total > 0)
+                .then(|| self.latency_ms_sum.load(Ordering::Relaxed) as f64 / total as f64),
+            max_latency_ms: (total > 0)
+                .then(|| self.latency_ms_max.load(Ordering::Relaxed) as f64),
+        }
+    }
+}
+
+async fn count_request(
+    State(metrics): State<Arc<RequestMetrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    metrics.in_flight.fetch_add(1, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    metrics.in_flight.fetch_sub(1, Ordering::Relaxed);
+    metrics.total.fetch_add(1, Ordering::Relaxed);
+    if response.status().is_server_error() {
+        metrics.errors.fetch_add(1, Ordering::Relaxed);
+    }
+    metrics.latency_ms_sum.fetch_add(elapsed_ms, Ordering::Relaxed);
+    metrics.latency_ms_max.fetch_max(elapsed_ms, Ordering::Relaxed);
+    response
+}
+
+#[utoipa::path(get, path = "/api/v1/monitor", operation_id = "getMonitor", tag = "system", responses(
+    (status = 200, description = "Live GPU/host readings and request counters", body = MonitorSnapshot)
+))]
+async fn monitor(State(state): State<AppState>) -> Json<MonitorSnapshot> {
+    let (gpus, gpu_probe_error, host) = match &state.monitor {
+        Some(provider) => provider.readings().await,
+        None => (
+            Vec::new(),
+            Some("monitor provider is not configured".to_owned()),
+            MonitorHost { ram_used_bytes: None, ram_total_bytes: None },
+        ),
+    };
+    Json(MonitorSnapshot {
+        captured_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default(),
+        gpus,
+        gpu_probe_error,
+        host,
+        requests: state.metrics.snapshot(),
+    })
 }
 
 #[utoipa::path(get, path = "/api/v1/hardware/devices", operation_id = "getHardwareDevices", tag = "system", responses(
@@ -1784,6 +1866,7 @@ mod document {
         paths(
             health,
             hardware,
+            monitor,
             get_hardware_devices,
             set_hardware_devices,
             get_model_store,
