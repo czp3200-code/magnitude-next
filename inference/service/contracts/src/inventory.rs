@@ -1276,3 +1276,61 @@ mod tests {
         assert!(InventoryEntryId::parse("mdl_short").is_err());
     }
 }
+
+/// One GPU's live readings. `None` means the driver did not report it; never a
+/// fabricated zero.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorGpu {
+    pub index: u32,
+    pub name: String,
+    pub temperature_c: Option<f64>,
+    pub power_w: Option<f64>,
+    pub power_limit_w: Option<f64>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+    pub utilization_percent: Option<f64>,
+}
+
+/// Host readings; `None` where the platform does not report them here.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorHost {
+    pub ram_used_bytes: Option<u64>,
+    pub ram_total_bytes: Option<u64>,
+}
+
+/// Request counters since process start, counted at the HTTP layer.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorRequests {
+    pub total: u64,
+    pub errors: u64,
+    pub in_flight: u64,
+    pub avg_latency_ms: Option<f64>,
+    pub max_latency_ms: Option<f64>,
+}
+
+/// `GET /api/v1/monitor`: live GPU/host readings plus request counters, so a
+/// problem on the machine is visible without reading logs. Resident model
+/// state stays on `GET /api/v1/instances`.
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorSnapshot {
+    pub captured_at: u64,
+    pub gpus: Vec<MonitorGpu>,
+    /// Why `gpus` is empty (no driver tool, probe failed); `None` when read.
+    pub gpu_probe_error: Option<String>,
+    pub host: MonitorHost,
+    pub requests: MonitorRequests,
+}
+
+/// Live GPU/host readings for the monitor endpoint. Implementations cache
+/// briefly; a failed probe reports `gpu_probe_error`, never invented values.
+pub trait MonitorProvider: Send + Sync + 'static {
+    fn readings(&self) -> BoxFuture<'_, (Vec<MonitorGpu>, Option<String>, MonitorHost)>;
+}
