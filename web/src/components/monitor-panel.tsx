@@ -12,6 +12,36 @@ type Gpu = {
   memoryTotalBytes: number | null
   utilizationPercent: number | null
 }
+/** One model instance from GET /api/v1/instances. The snapshot also carries
+ *  the latest terminal instance per model, so residency must be derived
+ *  from the lifecycle tag, never from the list length. */
+type Instance = {
+  id: string
+  modelId: string
+  lifecycle:
+    | { _tag: "Loading"; stage: string; fraction: number }
+    | { _tag: "Ready"; allocation: Allocation }
+    | { _tag: "Stopping"; reason: string; allocation: { _tag: string; allocation?: Allocation } }
+    | { _tag: "Stopped"; reason: string }
+    | { _tag: "Failed" }
+}
+type Allocation = {
+  contextWindowTokens: number
+  memoryDomains: {
+    memoryDomainId: string
+    modelBytes: number
+    contextBytes: number
+    computeBytes: number
+    auxiliaryBytes: number
+  }[]
+  streaming?: {
+    experts: number
+    slots: number
+    tiers: { memoryDomainId: string; bytes: number }[]
+    host?: { memoryDomainId: string; slots: number; ceilingSlots: number; bytes: number }
+    diskBytes: number
+  }
+}
 type Monitor = {
   gpus: Gpu[]
   gpuProbeError: string | null
@@ -55,9 +85,50 @@ function Stat({ label, value, tone }: { label: string; value: string; tone?: str
   )
 }
 
+const domainTotal = (d: Allocation["memoryDomains"][number]) =>
+  d.modelBytes + d.contextBytes + d.computeBytes + d.auxiliaryBytes
+/** Host RAM domains are named for the system; device domains for the device. */
+const domainKind = (id: string) => (/system|host|ram|cpu/i.test(id) ? "RAM" : "VRAM")
+
+function Residency({ instance }: { instance: Instance }) {
+  const life = instance.lifecycle
+  const allocation = life._tag === "Ready" ? life.allocation
+    : life._tag === "Stopping" ? life.allocation.allocation : undefined
+  const state = life._tag === "Loading" ? `Loading ${life.stage} ${Math.round(life.fraction * 100)}%`
+    : life._tag === "Stopping" ? `Stopping (${life.reason})` : life._tag
+  const s = allocation?.streaming
+  return (
+    <div className="rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-850">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="truncate text-sm font-medium">{instance.modelId}</span>
+        <span className={`shrink-0 text-xs font-medium ${life._tag === "Ready" ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}`}>{state}</span>
+      </div>
+      {allocation ? (
+        <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-sm tabular-nums">
+          {allocation.memoryDomains.map(d => (
+            <span key={d.memoryDomainId}>
+              {domainKind(d.memoryDomainId)} <strong>{gib(domainTotal(d))}</strong>
+              <span className="text-slate-400"> ({d.memoryDomainId})</span>
+            </span>
+          ))}
+          <span className="text-slate-500">ctx {allocation.contextWindowTokens.toLocaleString()}</span>
+        </div>
+      ) : <p className="mt-1 text-sm text-slate-500">No memory held yet.</p>}
+      {s && (
+        <p className="mt-1 text-sm tabular-nums text-slate-600 dark:text-slate-300">
+          Experts {s.slots}/{s.experts} slots resident
+          {s.tiers.map(t => <span key={t.memoryDomainId}> · {domainKind(t.memoryDomainId)} {gib(t.bytes)}</span>)}
+          {s.host && <span> · RAM tier {gib(s.host.bytes)} ({s.host.slots}/{s.host.ceilingSlots} slots)</span>}
+          <span> · disk {gib(s.diskBytes)}</span>
+        </p>
+      )}
+    </div>
+  )
+}
+
 export function MonitorPanel() {
   const [monitor, setMonitor] = useState<Monitor | null>(null)
-  const [instances, setInstances] = useState<string>("—")
+  const [instances, setInstances] = useState<Instance[] | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -71,8 +142,12 @@ export function MonitorPanel() {
         if (!alive) return
         setMonitor(m as Monitor)
         setError(null)
-        const list = (i as { instances?: unknown[] } | null)?.instances
-        setInstances(Array.isArray(list) ? String(list.length) : "—")
+        const list = (i as { instances?: Instance[] } | null)?.instances
+        // Terminal instances stay in the snapshot for history; only
+        // Loading/Ready/Stopping actually hold memory.
+        setInstances(Array.isArray(list)
+          ? list.filter(x => x.lifecycle._tag !== "Stopped" && x.lifecycle._tag !== "Failed")
+          : null)
       } catch (e) {
         if (alive) setError(e instanceof Error ? e.message : "monitor unavailable")
       }
@@ -125,7 +200,7 @@ export function MonitorPanel() {
       <section className="rounded-xl border border-slate-200 p-4 dark:border-slate-750">
         <h3 className="mb-3 text-sm font-semibold">Service</h3>
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          <Stat label="Resident instances" value={instances} />
+          <Stat label="Resident instances" value={instances === null ? "—" : String(instances.length)} />
           <Stat label="Requests" value={String(r.total)} />
           <Stat label="Errors (5xx)" value={String(r.errors)} tone={r.errors > 0 ? "text-red-600 dark:text-red-400" : undefined} />
           <Stat label="In flight" value={String(r.inFlight)} />
@@ -133,6 +208,14 @@ export function MonitorPanel() {
           <Stat label="Latency max" value={num(r.maxLatencyMs, " ms")} />
           <Stat label="Host RAM" value={`${gib(monitor.host.ramUsedBytes)} / ${gib(monitor.host.ramTotalBytes)}`} />
         </div>
+      </section>
+      <section className="rounded-xl border border-slate-200 p-4 dark:border-slate-750">
+        <h3 className="mb-3 text-sm font-semibold">Model residency</h3>
+        {instances === null
+          ? <p className="text-sm text-slate-500">Instance list unavailable.</p>
+          : instances.length === 0
+            ? <p className="text-sm text-slate-500">No model resident. Load one and its VRAM/RAM split shows here.</p>
+            : <div className="flex flex-col gap-2">{instances.map(x => <Residency key={x.id} instance={x} />)}</div>}
       </section>
       <p className="text-xs text-slate-400">Refreshes every 2 seconds. “—” means the driver or OS did not report it.</p>
     </div>
