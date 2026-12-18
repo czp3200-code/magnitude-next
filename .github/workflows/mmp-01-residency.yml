@@ -50,3 +50,21 @@ jobs:
         run: cargo check --manifest-path inference/Cargo.toml -p magnitude-service-server --locked
       - name: Run server crate tests (${{ matrix.shard.name }})
         run: cargo test --manifest-path inference/Cargo.toml -p magnitude-service-server --locked --no-fail-fast ${{ matrix.shard.filter }}
+
+  windows-build:
+    name: windows build (server crate, no GPU)
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: inference
+          key: mmp-01-windows-build
+      # Scope: Windows compile+link of the server crate on a GPU-less runner.
+      # CUDA is loaded dynamically at runtime, so no CUDA toolkit/GPU is
+      # needed to build; kernel execution is NOT validated here and stays
+      # for the local 3090Ti physical CUDA validation.
+      - name: Build server crate (Windows)
+        run: cargo build --manifest-path inference/Cargo.toml -p magnitude-service-server --locked
