@@ -1971,13 +1971,15 @@ impl<D: ModelResidencyDriver> ModelResidency<D> {
     }
 
     fn retirement_failure(&self) -> Option<&ModelOperationFailure> {
-        let failure = |state: &ResidencyState<D::Resident>| match state {
-            ResidencyState::Releasing(ReleasingResidency {
-                operation: ReleaseOperation::RetirementFailed { failure, .. },
-                ..
-            }) => Some(failure),
-            _ => None,
-        };
+        fn failure<R>(state: &ResidencyState<R>) -> Option<&ModelOperationFailure> {
+            match state {
+                ResidencyState::Releasing(ReleasingResidency {
+                    operation: ReleaseOperation::RetirementFailed { failure, .. },
+                    ..
+                }) => Some(failure),
+                _ => None,
+            }
+        }
         failure(&self.state).or_else(|| self.states.values().find_map(failure))
     }
 
@@ -2632,7 +2634,22 @@ mod tests {
         Arc<Mutex<Vec<Arc<TestResidencyWorker>>>>,
         tokio::task::JoinHandle<()>,
     ) {
-        test_residency_with_idle_timeout(auto_ready, std::time::Duration::from_secs(600))
+        let (client, loads, workers, _idles, actor) =
+            test_residency_full(auto_ready, std::time::Duration::from_secs(600));
+        (client, loads, workers, actor)
+    }
+
+    fn test_residency_with_idles(
+        auto_ready: bool,
+    ) -> (
+        ResidencyClient<TestResident>,
+        tokio::sync::mpsc::UnboundedReceiver<(ModelInstanceId, String)>,
+        Arc<Mutex<Vec<Published>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client, loads, _workers, idles, actor) =
+            test_residency_full(auto_ready, std::time::Duration::from_secs(600));
+        (client, loads, idles, actor)
     }
 
     fn test_residency_with_idle_timeout(
@@ -2644,9 +2661,25 @@ mod tests {
         Arc<Mutex<Vec<Arc<TestResidencyWorker>>>>,
         tokio::task::JoinHandle<()>,
     ) {
+        let (client, loads, workers, _idles, actor) =
+            test_residency_full(auto_ready, idle_timeout);
+        (client, loads, workers, actor)
+    }
+
+    fn test_residency_full(
+        auto_ready: bool,
+        idle_timeout: std::time::Duration,
+    ) -> (
+        ResidencyClient<TestResident>,
+        tokio::sync::mpsc::UnboundedReceiver<(ModelInstanceId, String)>,
+        Arc<Mutex<Vec<Arc<TestResidencyWorker>>>>,
+        Arc<Mutex<Vec<Published>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (client, inbox) = ResidencyClient::channel();
         let (loads, load_events) = tokio::sync::mpsc::unbounded_channel();
         let workers = Arc::new(Mutex::new(Vec::new()));
+        let idles = Arc::new(Mutex::new(Vec::new()));
         let driver = TestResidencyDriver {
             client: client.clone(),
             next_instance_id: Arc::new(AtomicU64::new(1)),
@@ -2654,12 +2687,12 @@ mod tests {
             auto_ready,
             workers: Arc::clone(&workers),
             idle_timeout,
-            idles: Arc::default(),
+            idles: Arc::clone(&idles),
             sequences: Arc::default(),
             demand_ends: Arc::default(),
         };
         let actor = tokio::spawn(ModelResidency::new(driver).run(inbox));
-        (client, load_events, workers, actor)
+        (client, load_events, workers, idles, actor)
     }
 
     #[test]
@@ -4328,7 +4361,7 @@ mod tests {
     /// are routed by instance ID, so stopping A cannot replace or terminalize B.
     #[tokio::test]
     async fn two_models_load_ready_and_release_independently() {
-        let (client, mut loads, idles, actor) = test_residency(false);
+        let (client, mut loads, idles, actor) = test_residency_with_idles(false);
         let acquire = |model: &'static str| {
             let client = client.clone();
             tokio::spawn(async move {
