@@ -22,7 +22,16 @@ permissions:
 jobs:
   residency:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: residency
+            filter: "residency"
+          - name: rest
+            filter: "-- --skip residency"
+    name: residency (${{ matrix.shard.name }})
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,9 +39,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: inference
+          key: mmp-01-${{ matrix.shard.name }}
       - name: Check patch whitespace
+        if: matrix.shard.name == 'residency'
         run: git diff --check 8401c3d59b704542742b98d3a2cf3dfa0100c33f...HEAD
       - name: Compile server crate
         run: cargo check --manifest-path inference/Cargo.toml -p magnitude-service-server --locked
-      - name: Run server crate tests
-        run: cargo test --manifest-path inference/Cargo.toml -p magnitude-service-server --locked --no-fail-fast
+      - name: Run server crate tests (${{ matrix.shard.name }})
+        run: cargo test --manifest-path inference/Cargo.toml -p magnitude-service-server --locked --no-fail-fast ${{ matrix.shard.filter }}
