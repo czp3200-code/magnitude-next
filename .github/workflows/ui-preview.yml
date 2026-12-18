@@ -1,0 +1,48 @@
+name: UI preview screenshots
+# Manual only: builds web UI, serves dist, headless-screenshots pages,
+# uploads PNGs as artifact. Backend API is not running, so pages show
+# their no-service / empty states (honest preview, not fake data).
+on:
+  workflow_dispatch:
+
+jobs:
+  screenshot:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install web deps
+        run: bun install --filter @magnitudedev/web
+      - name: Generate version files
+        run: bun run packages/version/scripts/generate-version.ts
+      - name: Build web UI
+        working-directory: web
+        run: bun run build
+      - name: Install playwright chromium
+        run: bun x playwright@1.62.1 install --with-deps chromium
+      - name: Screenshot
+        shell: bash
+        run: |
+          mkdir -p ui-preview
+          (cd web/dist && python3 -m http.server 8931 &) || (cd web/dist && python -m http.server 8931 &)
+          sleep 3
+          cat > shot.mjs <<'EOF'
+          import { chromium } from 'playwright';
+          const b = await chromium.launch();
+          const p = await b.newPage({ viewport: { width: 1440, height: 900 } });
+          await p.goto('http://127.0.0.1:8931/', { waitUntil: 'networkidle', timeout: 30000 }).catch(()=>{});
+          await p.waitForTimeout(3000);
+          await p.screenshot({ path: 'ui-preview/home.png', fullPage: true });
+          await b.close();
+          EOF
+          bun add playwright@1.62.1
+          node shot.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-preview-${{ matrix.os }}
+          path: ui-preview/
