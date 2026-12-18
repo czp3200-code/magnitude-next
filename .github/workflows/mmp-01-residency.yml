@@ -22,7 +22,7 @@ permissions:
 jobs:
   residency:
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +43,7 @@ jobs:
         with:
           workspaces: inference
           key: mmp-01-${{ matrix.shard.name }}
+          cache-on-failure: true
       - name: Check patch whitespace
         if: matrix.shard.name == 'residency'
         run: git diff --check 8401c3d59b704542742b98d3a2cf3dfa0100c33f...HEAD
@@ -54,7 +55,7 @@ jobs:
   windows-build:
     name: windows build (server crate, no GPU)
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -62,6 +63,7 @@ jobs:
         with:
           workspaces: inference
           key: mmp-01-windows-build
+          cache-on-failure: true
       # Scope: Windows compile+link of the server crate on a GPU-less runner.
       # CUDA is loaded dynamically at runtime, so no CUDA toolkit/GPU is
       # needed to build; kernel execution is NOT validated here and stays
