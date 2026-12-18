@@ -22,6 +22,7 @@ use magnitude_service_server::allocator;
 use magnitude_service_server::build_identity;
 use magnitude_service_server::configurations::LoadBounds;
 use magnitude_service_server::machine_budget::{Duty, MachineBudget};
+use magnitude_service_server::monitor::SystemMonitor;
 use magnitude_service_server::residency::worker::run_inference_worker;
 use magnitude_service_server::store_runtime::{StoreRuntimeConfig, SwappableRuntime};
 use magnitude_service_server::worker_process::{self, WorkerLauncher};
@@ -276,6 +277,7 @@ async fn run(command: Command) -> anyhow::Result<()> {
                 )
                 .with_model_assessments(Arc::new(runtime.clone()))
                 .with_hardware(Arc::new(runtime.clone()))
+                .with_monitor(Arc::new(SystemMonitor::default()))
                 .with_hardware_devices(Arc::new(runtime.clone()))
                 .with_model_store(Arc::new(runtime.clone()))
                 .with_model_controller(Arc::new(runtime.clone()));
