@@ -65,6 +65,7 @@ import { ActionTooltip } from "./components/ui/tooltip"
 import { AppModal, ModalBody } from "./components/app-modal"
 import { SettingsStatus } from "./components/settings-status"
 import { HarnessConnections, type CommandModel } from "./components/harness-connections"
+import { MonitorPanel } from "./components/monitor-panel"
 import { HarnessSetupList } from "./components/harness-setup"
 import { OtherApps } from "./components/other-apps"
 import { ModelLocationsRow, ModelLocationsView } from "./components/model-locations"
@@ -606,13 +607,14 @@ function SignOutRow() {
     alert={Result.isFailure(signingOut) && !signingOut.waiting ? <ErrorNotice title="Couldn’t sign out" description="Check that this device can still reach Magnitude, then try again." /> : undefined}
     control={<Button size="sm" variant="outline" disabled={signingOut.waiting} onClick={() => run()}>Sign out</Button>} />
 }
-type SettingsTab = "general" | "chat" | "storage" | "network" | "usage" | "about"
+type SettingsTab = "general" | "chat" | "storage" | "network" | "usage" | "monitor" | "about"
 const settingsTabs: ReadonlyArray<{ readonly key: SettingsTab; readonly label: string; readonly icon: Icon }> = [
   { key: "general", label: "General", icon: SlidersIcon },
   { key: "chat", label: "Chat", icon: ChatCircleIcon },
   { key: "storage", label: "Storage", icon: HardDrivesIcon },
   { key: "network", label: "Network", icon: WifiHighIcon },
   { key: "usage", label: "Usage", icon: ChartBarIcon },
+  { key: "monitor", label: "Monitor", icon: ChartBarIcon },
   { key: "about", label: "About", icon: InfoIcon },
 ]
 const settingsTabFor = (page: ApplicationPage): SettingsTab => page === "usage" ? page : "general"
@@ -677,6 +679,7 @@ function SettingsModal({ observation, initial, onClose }: { observation: Service
             {tab === "storage" && <SettingsGroup><ModelStorageRow /><ModelLocationsRow onManage={() => setLocations(true)} /></SettingsGroup>}
             {tab === "network" && <SettingsGroup><NetworkAccessRows /></SettingsGroup>}
             {tab === "usage" && <ServingUsage />}
+            {tab === "monitor" && <MonitorPanel />}
             {tab === "about" && <><SettingsGroup><AboutRow /><VersionRow /></SettingsGroup>{remote && <SettingsGroup label="This browser"><SignOutRow /></SettingsGroup>}</>}
           </ErrorBoundary>
         </ModalBody>}
