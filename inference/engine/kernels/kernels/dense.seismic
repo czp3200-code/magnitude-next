@@ -714,17 +714,6 @@ projection dense for cuda:
         threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
         shared_bytes (SHARED_ROW_FITS * PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2)
     launch gemv16 when ORDERED_ANY == 0 and M > 8 and M <= GEMV_ROWS and PLANES == 0:
-        # The verify band (9..16 rows) tunes residency over unstated (0)
-        # or stating 1 block per SM; it used to hardcode an unstated grid
-        # at residency 1, which pinned KSPLIT > 1 forms to one block per
-        # SM through the top named barrier id and never let the tuner
-        # measure the alternative. Residency 2 is pruned, unlike `gemv`:
-        # at two row bands the accumulators double, so stating 2 blocks
-        # per SM squeezes registers exactly where this band is heaviest.
-        # Measured on RTX 3090 Ti (Qwen4-35B-A3B IQ4_XS, 256K + draft):
-        # default 2 regressed 159.5 to 131 tok/s; default 1 with 2 still
-        # tunable recovered only to 147-149, so 2 leaves the domain.
-        params (RESIDENCY16 in [0, 1] default 1)
         reads (INT8, STAGING)
         alike (gemv)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)), 1, G)
