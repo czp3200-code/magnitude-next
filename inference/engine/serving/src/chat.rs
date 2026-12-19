@@ -1803,6 +1803,29 @@ pub async fn chat_completions(
                     let (output, completion) = collect(stream)
                         .await
                         .map_err(|error| ApiError::from(error).with_param("messages"))?;
+                    tracing::info!(
+                        completion.id = %id,
+                        model.id = %adapted.model,
+                        input.tokens = completion.usage.input_tokens,
+                        output.tokens = completion.usage.output_tokens,
+                        prompt.ms = completion.timings.prompt_ms,
+                        decode.ms = completion.timings.decode_ms,
+                        decode.tokens_per_second = if completion.timings.decode_ms > 0.0 {
+                            completion.usage.output_tokens.saturating_sub(1) as f64 * 1_000.0
+                                / completion.timings.decode_ms
+                        } else {
+                            0.0
+                        },
+                        draft.tokens = completion.timings.draft_tokens,
+                        draft.accepted = completion.timings.accepted_draft_tokens,
+                        draft.acceptance_rate = if completion.timings.draft_tokens > 0 {
+                            completion.timings.accepted_draft_tokens as f64
+                                / completion.timings.draft_tokens as f64
+                        } else {
+                            0.0
+                        },
+                        "chat completion finished"
+                    );
                     let response = Json(chat_completion_response(
                         id.clone(),
                         created,
@@ -1897,6 +1920,20 @@ async fn stream_chat(
                     output.tokens = completion.usage.output_tokens,
                     prompt.ms = completion.timings.prompt_ms,
                     decode.ms = completion.timings.decode_ms,
+                    decode.tokens_per_second = if completion.timings.decode_ms > 0.0 {
+                        completion.usage.output_tokens.saturating_sub(1) as f64 * 1_000.0
+                            / completion.timings.decode_ms
+                    } else {
+                        0.0
+                    },
+                    draft.tokens = completion.timings.draft_tokens,
+                    draft.accepted = completion.timings.accepted_draft_tokens,
+                    draft.acceptance_rate = if completion.timings.draft_tokens > 0 {
+                        completion.timings.accepted_draft_tokens as f64
+                            / completion.timings.draft_tokens as f64
+                    } else {
+                        0.0
+                    },
                     "chat completion finished"
                 );
                 let timings = timing_values(&completion.snapshot());
