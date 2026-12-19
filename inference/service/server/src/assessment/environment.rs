@@ -20,9 +20,21 @@ use std::sync::Arc;
 pub fn serving_policy() -> ModelPolicy {
     // Route sample experiment, off by default: recording routes and
     // host-token rows (no lookahead chaining) so each row's exact input
-    // token is known. See `MAGNITUDE_ROUTE_SAMPLE`.
+    // token is known. Recording only serves a streamed load: a whole
+    // (fully resident) layer's route writes no routing record the host
+    // reads, so at 256K on a 24 GiB card every layer was whole and the
+    // sample's layers came back empty. Bound the device weight room
+    // (default 14 GiB, `MAGNITUDE_ROUTE_SAMPLE_ROOM_GIB` overrides) so
+    // experts stream and their routes are recorded. See
+    // `MAGNITUDE_ROUTE_SAMPLE`.
     if std::env::var_os("MAGNITUDE_ROUTE_SAMPLE").is_some_and(|v| !v.is_empty()) {
-        return ModelPolicy { record_routes: true, lookahead: false, ..ModelPolicy::default() };
+        let gib: u64 = std::env::var("MAGNITUDE_ROUTE_SAMPLE_ROOM_GIB").ok().and_then(|v| v.parse().ok()).filter(|&g| g > 0).unwrap_or(14);
+        return ModelPolicy {
+            record_routes: true,
+            lookahead: false,
+            weight_bound: Some(magnitude_executor::WeightBound::Room(gib << 30)),
+            ..ModelPolicy::default()
+        };
     }
     ModelPolicy::default()
 }
