@@ -45,7 +45,7 @@ fn trace_env() -> &'static TraceEnv {
     })
 }
 
-/// Aggregated host timing, logged every 256 finished steps so the host
+/// Aggregated host timing, logged every 64 finished steps so the host
 /// submission cost is visible without per-step log spam.
 struct HostTimingAgg {
     steps: AtomicU64,
@@ -88,7 +88,7 @@ fn record_host_timing(timing: &TargetHostTiming) {
         agg.gap_max_us.fetch_max(gap, Ordering::Relaxed);
     }
     let steps = agg.steps.fetch_add(1, Ordering::Relaxed) + 1;
-    if steps % 256 == 0 {
+    if steps % 64 == 0 {
         let gap_steps = agg.gap_steps.load(Ordering::Relaxed).max(1);
         eprintln!(
             "target host timing steps={} launch_avg_us={} launch_max_us={} encode_avg_us={} encode_max_us={} selection_to_commit_avg_us={} selection_to_commit_max_us={} finish_avg_us={}",
@@ -1095,6 +1095,27 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             !matches!(target_timed, Timed::Untimed),
             !matches!(timed, Timed::Untimed),
         );
+        // Read the selection before `complete` runs the expert bank's
+        // telemetry/pricing bookkeeping: the tensor is ready once the
+        // flight finished, and the token should not wait behind routing
+        // records, sorts, and the recorded lock.
+        let upload = batch.upload();
+        let selected = if upload.select_rows.is_empty() {
+            Vec::new()
+        } else {
+            let tensor = output
+                .readout
+                .as_ref()
+                .and_then(|result| result.selected.as_ref())
+                .expect("invariant violated: completed target has no selection tensor")
+                .slice_leading(0, upload.select_rows.len() as u64)
+                .map_err(|error| error.to_string())?;
+            let bytes = tensor.tensor().read_to_host().map_err(|error| {
+                DomainError::Device(crate::DeviceError::Transfer(error.to_string()))
+            })?;
+            self.selection_read = Some(Instant::now());
+            decode_selected(&bytes)?
+        };
         let crate::programs::native_target::CompletedTargetOutput {
             readout: output,
             commits,
@@ -1118,7 +1139,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                     .get_or_insert(error);
             }
         }
-        let upload = batch.upload();
         // Which rows are front rows, as the batch packed them: each leaves
         // its request's rows for its outcome's `front`.
         let front_rows = upload.front.to_vec();
@@ -1126,21 +1146,6 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             self.trace_block_rows(rows, batch.actual_rows())
                 .map_err(DomainError::invariant)?;
         }
-        let selected = if upload.select_rows.is_empty() {
-            Vec::new()
-        } else {
-            let tensor = output
-                .as_ref()
-                .and_then(|result| result.selected.as_ref())
-                .expect("invariant violated: completed target has no selection tensor")
-                .slice_leading(0, upload.select_rows.len() as u64)
-                .map_err(|error| error.to_string())?;
-            let bytes = tensor.tensor().read_to_host().map_err(|error| {
-                DomainError::Device(crate::DeviceError::Transfer(error.to_string()))
-            })?;
-            self.selection_read = Some(Instant::now());
-            decode_selected(&bytes)?
-        };
         // The guesses of the chain made behind the step, per selected row:
         // the front head launch's entry row of each (`guess_chain`'s
         // `guesses`); none of a step that chains nothing.
