@@ -1492,6 +1492,7 @@ struct RequestBaseline {
     growth_refusals: u64,
     cpu_site_jobs: u64,
     cpu_site_experts: u64,
+    decode_steps: u64,
 }
 
 /// Snapshot of [`DriveEngagement`] cumulative counters emitted on load
@@ -1520,6 +1521,7 @@ pub(super) struct EngagementSnapshot {
     pub(super) growth_refusals: u64,
     pub(super) cpu_site_jobs: u64,
     pub(super) cpu_site_experts: u64,
+    pub(super) decode_steps: u64,
 }
 
 impl EngagementSnapshot {
@@ -1550,7 +1552,7 @@ impl EngagementSnapshot {
         let active_drive_ms = self.active_drive_ns as f64 / 1_000_000.0;
         let dma_wait_ms = self.dma_host_wait_ns as f64 / 1_000_000.0;
         format!(
-            "drive_busy_fraction={:.3} burst_wall_ms={:.3} active_drive_ms={:.3} ssd_bytes_decode_burst={} ssd_bytes_request_total={} bytes_hidden={} bytes_exposed={} staged_hits={} link_staged_hits={} link_staged_bytes={} landed_hits={} carryover_hits={} carryover_wasted={} dma_calls={} dma_skipped_zero_miss={} dma_experts={} dma_bytes={} dma_overflow={} dma_wait_ms={:.3} growth_refusals={} cpu_site_jobs={} cpu_site_experts={} vram_slots={} host_slots={} total_experts={}",
+            "drive_busy_fraction={:.3} burst_wall_ms={:.3} active_drive_ms={:.3} ssd_bytes_decode_burst={} ssd_bytes_request_total={} bytes_hidden={} bytes_exposed={} staged_hits={} link_staged_hits={} link_staged_bytes={} landed_hits={} carryover_hits={} carryover_wasted={} dma_calls={} dma_skipped_zero_miss={} dma_experts={} dma_bytes={} dma_overflow={} dma_wait_ms={:.3} growth_refusals={} cpu_site_jobs={} cpu_site_experts={} decode_steps={} miss_per_step={:.3} dma_wait_ms_per_step={:.3} cpu_site_experts_per_step={:.3} vram_slots={} host_slots={} total_experts={}",
             self.drive_busy_fraction,
             burst_wall_ms,
             active_drive_ms,
@@ -1573,6 +1575,10 @@ impl EngagementSnapshot {
             self.growth_refusals,
             self.cpu_site_jobs,
             self.cpu_site_experts,
+            self.decode_steps,
+            self.dma_experts_landed as f64 / self.decode_steps.max(1) as f64,
+            dma_wait_ms / self.decode_steps.max(1) as f64,
+            self.cpu_site_experts as f64 / self.decode_steps.max(1) as f64,
             residency.vram_slots,
             residency.host_slots,
             residency.total_experts,
@@ -1606,6 +1612,7 @@ pub(super) struct RequestEngagementDelta {
     pub(super) req_growth_refusals: u64,
     pub(super) req_cpu_site_jobs: u64,
     pub(super) req_cpu_site_experts: u64,
+    pub(super) req_decode_steps: u64,
 }
 
 impl RequestEngagementDelta {
@@ -1636,7 +1643,7 @@ impl RequestEngagementDelta {
         let active_drive_ms = self.req_active_drive_ns as f64 / 1_000_000.0;
         let dma_wait_ms = self.req_dma_wait_ns as f64 / 1_000_000.0;
         format!(
-            "drive_busy_fraction={:.3} req_burst_wall_ms={:.3} req_active_drive_ms={:.3} req_ssd_bytes_decode_burst={} req_ssd_bytes_request_total={} req_bytes_hidden={} req_bytes_exposed={} req_staged_hits={} req_link_staged_hits={} req_link_staged_bytes={} req_landed_hits={} req_carryover_hits={} req_carryover_wasted={} req_dma_calls={} req_dma_skipped_zero_miss={} req_dma_experts={} req_dma_bytes={} req_dma_overflow={} req_dma_wait_ms={:.3} req_growth_refusals={} req_cpu_site_jobs={} req_cpu_site_experts={} vram_slots={} host_slots={} total_experts={} vram_held={}/{} vram_reserve={}",
+            "drive_busy_fraction={:.3} req_burst_wall_ms={:.3} req_active_drive_ms={:.3} req_ssd_bytes_decode_burst={} req_ssd_bytes_request_total={} req_bytes_hidden={} req_bytes_exposed={} req_staged_hits={} req_link_staged_hits={} req_link_staged_bytes={} req_landed_hits={} req_carryover_hits={} req_carryover_wasted={} req_dma_calls={} req_dma_skipped_zero_miss={} req_dma_experts={} req_dma_bytes={} req_dma_overflow={} req_dma_wait_ms={:.3} req_growth_refusals={} req_cpu_site_jobs={} req_cpu_site_experts={} req_decode_steps={} req_miss_per_step={:.3} req_dma_wait_ms_per_step={:.3} req_cpu_site_experts_per_step={:.3} vram_slots={} host_slots={} total_experts={} vram_held={}/{} vram_reserve={}",
             self.drive_busy_fraction,
             burst_wall_ms,
             active_drive_ms,
@@ -1659,6 +1666,10 @@ impl RequestEngagementDelta {
             self.req_growth_refusals,
             self.req_cpu_site_jobs,
             self.req_cpu_site_experts,
+            self.req_decode_steps,
+            self.req_dma_experts as f64 / self.req_decode_steps.max(1) as f64,
+            dma_wait_ms / self.req_decode_steps.max(1) as f64,
+            self.req_cpu_site_experts as f64 / self.req_decode_steps.max(1) as f64,
             residency.vram_slots,
             residency.host_slots,
             residency.total_experts,
@@ -1719,6 +1730,9 @@ pub(super) struct DriveEngagement {
     /// prefill time into the next request's decode timeline).
     decode_timeline_epoch: AtomicU64,
     growth_refusals: AtomicU64,
+    /// Decode/verify steps begun since the load (`on_decode_began`): the
+    /// denominator for per-token miss and transfer-wait figures.
+    decode_steps: AtomicU64,
 }
 
 impl Default for DriveEngagement {
@@ -1751,6 +1765,7 @@ impl Default for DriveEngagement {
             decode_timeline_last: Mutex::new([0; 10]),
             decode_timeline_epoch: AtomicU64::new(0),
             growth_refusals: AtomicU64::new(0),
+            decode_steps: AtomicU64::new(0),
         }
     }
 }
@@ -1759,6 +1774,7 @@ impl DriveEngagement {
     /// Mark a decode/verify burst step starting so `drive_busy_fraction`
     /// accumulates pure active-burst wall time (never inter-request idle gaps).
     pub(super) fn on_decode_began(&self, now: Instant) {
+        self.decode_steps.fetch_add(1, Ordering::Relaxed);
         let mut clock = self.clock.lock().expect("drive engagement clock");
         clock.active_decode_steps = clock.active_decode_steps.saturating_add(1);
         clock.in_draft_window = false;
@@ -2060,6 +2076,7 @@ impl DriveEngagement {
             growth_refusals: self.growth_refusals.load(Ordering::Relaxed),
             cpu_site_jobs,
             cpu_site_experts,
+            decode_steps: self.decode_steps.load(Ordering::Relaxed),
         }
     }
 
@@ -2142,6 +2159,7 @@ impl DriveEngagement {
             growth_refusals: cur.growth_refusals,
             cpu_site_jobs: cur.cpu_site_jobs,
             cpu_site_experts: cur.cpu_site_experts,
+            decode_steps: cur.decode_steps,
         }
     }
 
@@ -2186,6 +2204,7 @@ impl DriveEngagement {
             req_growth_refusals: cur.growth_refusals.saturating_sub(prev.growth_refusals),
             req_cpu_site_jobs: cur.cpu_site_jobs.saturating_sub(prev.cpu_site_jobs),
             req_cpu_site_experts: cur.cpu_site_experts.saturating_sub(prev.cpu_site_experts),
+            req_decode_steps: cur.decode_steps.saturating_sub(prev.decode_steps),
         };
         *prev = cur;
         delta
