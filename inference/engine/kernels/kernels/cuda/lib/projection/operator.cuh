@@ -1794,7 +1794,7 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
         const u64 group = local * Shape::GROUPS + Shape::group();
         auto run_external = [&]() {
             require_dynamic_shared(sizeof(Shared1));
-            gemv_segment_ready<Shape1>(*reinterpret_cast<Shared1 *>(shared_raw),
+            gemv_segment_ready<Shape1, 0, 0>(*reinterpret_cast<Shared1 *>(shared_raw),
                                        [&] { return GemvSource<UnordPro>::make(unord_pro, K, staged); }, M, K / 64,
                                        group, s.rows[I], weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
         };
@@ -1802,7 +1802,7 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
             if constexpr (ordered_shared_row_fits<K, Segments>()) {
                 const u64 offset = (K * SEISMIC_CONST_SHARED_ROW_PAIR_BYTES / 2 + 15ull) & ~15ull;
                 require_dynamic_shared(offset + sizeof(Shared1));
-                gemv_segment_ready<Shape1>(*reinterpret_cast<Shared1 *>(shared_raw + offset),
+                gemv_segment_ready<Shape1, 0, 0>(*reinterpret_cast<Shared1 *>(shared_raw + offset),
                                            [&] { return shared_row(unord_pro, K); }, 1u, K / 64, group, s.rows[I],
                                            weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
             } else {
@@ -1828,7 +1828,7 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
                     form_row<Act>(prescaled, m, K, stage_buf);
                 __syncthreads();
             }
-            gemv_segment_ready<Shape1>(
+            gemv_segment_ready<Shape1, 0, 0>(
                 *reinterpret_cast<Shared1 *>(shared_raw),
                 [&] {
                     if constexpr (FP4_MMA && nvfp4_rows<UnordPro>::value)
@@ -1852,7 +1852,7 @@ __device__ __forceinline__ void ordered_gemv_segment_of(u8 *shared_raw, const Pr
         };
         auto run_wide = [&]() {
             require_dynamic_shared(sizeof(Shared));
-            gemv_segment_ready<Shape>(*reinterpret_cast<Shared *>(shared_raw),
+            gemv_segment_ready<Shape, 0, 0>(*reinterpret_cast<Shared *>(shared_raw),
                                       [&] { return GemvSource<UnordPro>::make(unord_pro, K, staged); }, M, K / 64,
                                       group, s.rows[I], weight_of<A>(s), weight_of<A + 1>(s), out_of<I>(s));
         };

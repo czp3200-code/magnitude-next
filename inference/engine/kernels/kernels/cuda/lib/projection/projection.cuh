@@ -2379,8 +2379,13 @@ template <class Shape, class WA, class WB, u64 GRID, int RESIDENCY, bool S8 = fa
         const u64 per = (GRID + SEISMIC_MULTIPROCESSORS - 1) / SEISMIC_MULTIPROCESSORS;
         return per < 1 ? 1 : per > MOST ? MOST : per;
     }
+    // RESIDENCY 0 is the unstated launch: low barrier ids, blocks sharing
+    // an SM as registers and shared memory allow (`GroupBarrier`), whatever
+    // grid the caller could state. It must not collapse into 1, or the
+    // tuner's 0 candidate measures the same kernel as its 1.
     static constexpr int value =
-        RECORDS || (GRID == 0 && Shape::WARPS == 4)
+        RESIDENCY == 0 ? 0
+        : RECORDS || (GRID == 0 && Shape::WARPS == 4)
             ? (GRID == 0 ? 0 : (int)wave())
             : (GRID == 0 ? 1 : wave() < (u64)RESIDENCY ? (int)wave() : RESIDENCY);
 };
