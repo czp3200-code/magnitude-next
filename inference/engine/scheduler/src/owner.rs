@@ -3170,26 +3170,32 @@ impl<F: ProgramFamily> Service<F> {
         // Requests whose drafted blocks await verification share the launch
         // that verifies them: its rows go to the proposals most often right,
         // whichever request drafted them.
-        let drafted = requests
-            .iter()
-            .filter_map(|id| Some((*id, self.requests[id].state.generation().draft_outlook()?)))
-            .collect::<Vec<_>>();
-        let outlooks = drafted
-            .iter()
-            .map(|(_, outlook)| outlook.clone())
-            .collect::<Vec<_>>();
-        let shares = magnitude_generation::share_rows(
-            &outlooks,
-            budget * drafted.len() / requests.len().max(1),
-        )
-        .map(|shares| {
-            drafted
+        // `share_rows` needs at least two drafted requests; a lone request
+        // (the common local case) skips building drafted/outlooks/shares.
+        let shares = if requests.len() < 2 {
+            BTreeMap::new()
+        } else {
+            let drafted = requests
                 .iter()
-                .map(|(id, _)| *id)
-                .zip(shares)
-                .collect::<BTreeMap<_, _>>()
-        })
-        .unwrap_or_default();
+                .filter_map(|id| Some((*id, self.requests[id].state.generation().draft_outlook()?)))
+                .collect::<Vec<_>>();
+            let outlooks = drafted
+                .iter()
+                .map(|(_, outlook)| outlook.clone())
+                .collect::<Vec<_>>();
+            magnitude_generation::share_rows(
+                &outlooks,
+                budget * drafted.len() / requests.len().max(1),
+            )
+            .map(|shares| {
+                drafted
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .zip(shares)
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .unwrap_or_default()
+        };
         for &id in &requests {
             // A reserved round holds a row, the fewest it takes, until its
             // launch builds it.
@@ -3555,7 +3561,16 @@ impl<F: ProgramFamily> Service<F> {
             if group_.lane() != crate::domain::DomainLane::Head {
                 let chunk_rows = self.scheduler.limits().prefill_tokens().max(1);
                 let decode_owed = round.selection.contended().then(|| self.scheduler.limits().decode_owed());
-                let alone = round.members.len() == 1
+                // Only a lone prefill chunk plans successors (`planned_prefill`
+                // returns empty otherwise); decode/verify groups skip the
+                // all-requests `alone` scan and merely clear stale planning
+                // through the same call.
+                let lone_prefill = matches!(
+                    group_.operations(),
+                    [Operation::Forward { kind: WorkKind::Prefill, .. }]
+                );
+                let alone = lone_prefill
+                    && round.members.len() == 1
                     && !self
                         .requests
                         .values()
