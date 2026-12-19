@@ -127,10 +127,17 @@ const readIdentity = (binary: string) =>
     Effect.mapError((cause) => new InferenceBuildFailed({ message: `the identity probe of ${binary} failed: ${String(cause)}` })),
   )
 
-const windowsRuntime = (files: readonly string[]) => Effect.gen(function* () {
+const windowsRuntime = (files: readonly string[], release: boolean) => Effect.gen(function* () {
   const redistributable = process.env.VCToolsRedistDir
   if (!redistributable) {
-    return yield* new InferenceBuildFailed({ message: "Windows builds require the Visual Studio compiler environment (VCToolsRedistDir)" })
+    if (release) {
+      return yield* new InferenceBuildFailed({ message: "Windows release builds require the Visual Studio compiler environment (VCToolsRedistDir)" })
+    }
+    // CRT closure is a distribution prerequisite, not a local-run one: a
+    // development build on this machine uses the installed CRT, and smoke
+    // fails honestly if it is missing. Release stays a hard requirement.
+    yield* Effect.logWarning("VCToolsRedistDir unset: skipping MSVC CRT collection for this development build (not redistributable)")
+    return []
   }
   // Seismic loads nvcuda.dll and vulkan-1.dll at runtime; neither may be an import.
   return yield* collectWindowsRuntime({
@@ -203,7 +210,7 @@ export const buildInference = ({
       ),
     })
     const crt = host.id.startsWith("windows-")
-      ? yield* windowsRuntime([binary, ...nvrtc.libraries])
+      ? yield* windowsRuntime([binary, ...nvrtc.libraries], release)
       : []
     return { binary, identity, runtimeLibraries: [...nvrtc.libraries, ...crt], runtimeNotices: nvrtc.notices }
   })
