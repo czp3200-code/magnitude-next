@@ -90,7 +90,9 @@ fn record_host_timing(timing: &TargetHostTiming) {
     let steps = agg.steps.fetch_add(1, Ordering::Relaxed) + 1;
     if steps % 64 == 0 {
         let gap_steps = agg.gap_steps.load(Ordering::Relaxed).max(1);
-        eprintln!(
+        // tracing, not eprintln: the worker's stderr is not the service
+        // log, and this line never landed where log collection reads.
+        tracing::info!(
             "target host timing steps={} launch_avg_us={} launch_max_us={} encode_avg_us={} encode_max_us={} selection_to_commit_avg_us={} selection_to_commit_max_us={} finish_avg_us={}",
             steps,
             agg.launch_us.load(Ordering::Relaxed) / steps,
