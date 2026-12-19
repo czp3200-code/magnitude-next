@@ -61,9 +61,9 @@ __launch_bounds__(PROJECTION_GEMV_THREADS(KSPLIT), PROJECTION_GEMV_BLOCKS(KSPLIT
 #endif
 
 #ifdef SEISMIC_FORMING_DENSE_EXPAND_GEMV16
-template <unsigned INT8, unsigned STAGING, unsigned KSPLIT, unsigned RESIDENCY16>
-__launch_bounds__(256, PROJECTION_GEMV_BLOCKS(KSPLIT, RESIDENCY16)) __global__ void dense_expand_gemv16(SEISMIC_KERNEL_PARAMS) {
-    PROJECTION_GEMV(2, KSPLIT, STAGING, PROJECTION_GEMV_GRID(KSPLIT, RESIDENCY16), RESIDENCY16);
+template <unsigned INT8, unsigned STAGING, unsigned KSPLIT>
+__global__ void dense_expand_gemv16(SEISMIC_KERNEL_PARAMS) {
+    PROJECTION_GEMV(2, KSPLIT, STAGING, 0, 1);
 }
 #endif
 

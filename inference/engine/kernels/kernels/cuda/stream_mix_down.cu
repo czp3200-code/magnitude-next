@@ -299,8 +299,7 @@ __global__ void stream_mix_down_stage(SEISMIC_KERNEL_PARAMS) {
 }
 #endif
 
-#if defined(SEISMIC_FORMING_STREAM_MIX_DOWN_GEMV) || defined(SEISMIC_FORMING_STREAM_MIX_DOWN_GEMV1) || \
-    defined(SEISMIC_FORMING_STREAM_MIX_DOWN_GEMV16)
+#if defined(SEISMIC_FORMING_STREAM_MIX_DOWN_GEMV) || defined(SEISMIC_FORMING_STREAM_MIX_DOWN_GEMV1)
 template <int KSPLIT> __host__ __device__ constexpr int mix_down_gemv_warps() {
     const projection::u64 n_tiles = mix_down_n_tiles();
     if ((projection::u64)SEISMIC_DIM_S * n_tiles < (projection::u64)SEISMIC_DEVICE_UNITS)
@@ -342,11 +341,10 @@ __launch_bounds__(STREAM_MIX_DOWN_GEMV_WARPS(KSPLIT) * 32, STREAM_MIX_DOWN_GEMV_
 #endif
 
 #ifdef SEISMIC_FORMING_STREAM_MIX_DOWN_GEMV16
-template <unsigned INT8, unsigned STAGING, unsigned KSPLIT, unsigned RESIDENCY16>
-__launch_bounds__(256, STREAM_MIX_DOWN_GEMV_BLOCKS(KSPLIT, RESIDENCY16)) __global__
-    void stream_mix_down_gemv16(SEISMIC_KERNEL_PARAMS) {
+template <unsigned INT8, unsigned STAGING, unsigned KSPLIT>
+__global__ void stream_mix_down_gemv16(SEISMIC_KERNEL_PARAMS) {
     static_assert(INT8 == 0, "a parts projection's GEMV takes no int8_rule rows (`where`: PARTED == 0)");
-    mix_gemv<2, KSPLIT, STREAM_MIX_DOWN_GEMV_GRID(KSPLIT, RESIDENCY16), RESIDENCY16>(STREAM, STAGED_ROWS, INVERSE, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1,
+    mix_gemv<2, KSPLIT, 0, 1>(STREAM, STAGED_ROWS, INVERSE, SEISMIC_RESULT_2_STRIDE_0, SEISMIC_RESULT_2_STRIDE_1,
                               PARTIALS, ARRIVALS, (unsigned)SEISMIC_DIM_M, SEGMENTS);
 }
 #endif
