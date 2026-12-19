@@ -18,6 +18,12 @@ use std::sync::Arc;
 
 /// The engine configuration the service loads and assesses every model with.
 pub fn serving_policy() -> ModelPolicy {
+    // Route sample experiment, off by default: recording routes and
+    // host-token rows (no lookahead chaining) so each row's exact input
+    // token is known. See `MAGNITUDE_ROUTE_SAMPLE`.
+    if std::env::var_os("MAGNITUDE_ROUTE_SAMPLE").is_some_and(|v| !v.is_empty()) {
+        return ModelPolicy { record_routes: true, lookahead: false, ..ModelPolicy::default() };
+    }
     ModelPolicy::default()
 }
 
