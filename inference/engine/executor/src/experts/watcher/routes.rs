@@ -23,6 +23,10 @@ pub struct RoutedStep {
     pub sequence: u64,
     /// Each row's request and position, rows in order.
     pub rows: Vec<(u64, u64)>,
+    /// Each row's exact input token where the launch carried host tokens;
+    /// none of a device-chained row. This is the token fed in at the row's
+    /// position, never the token the step predicts.
+    pub tokens: Vec<Option<u32>>,
     /// Its rows' front bits (STEP_FRONT's: bit `r` where row `r` only runs
     /// ahead).
     pub front: u32,
@@ -179,7 +183,9 @@ impl RouteRecorder {
             })
             .collect();
         let rows = launch.placed().iter().map(|&(request, position)| (request.0, position)).collect();
-        recorded.steps.push(RoutedStep { sequence, rows, front: launch.front(), choices, keys: keys.layers.clone() });
+        let step = RoutedStep { sequence, rows, tokens: launch.tokens_in().to_vec(), front: launch.front(), choices, keys: keys.layers.clone() };
+        dump_sample(&step, selected);
+        recorded.steps.push(step);
     }
 
     /// The verdicts of judged front rows.
@@ -193,5 +199,39 @@ impl RouteRecorder {
         let mut recorded = self.recorded.lock().expect("the recorded routes");
         let selected = recorded.selected;
         std::mem::replace(&mut *recorded, RecordedRoutes { selected, ..RecordedRoutes::default() })
+    }
+}
+
+/// Route sample dump, off unless `MAGNITUDE_ROUTE_SAMPLE` names a file:
+/// one JSON line per recorded step, at most `MAGNITUDE_ROUTE_SAMPLE_STEPS`
+/// steps (default 32), optionally one layer (`MAGNITUDE_ROUTE_SAMPLE_LAYER`).
+/// Each row: step, position, exact input token, and per layer the expert
+/// ids the router actually selected. No scores, no weights.
+fn dump_sample(step: &RoutedStep, selected: usize) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    let Some(path) = PATH.get_or_init(|| std::env::var("MAGNITUDE_ROUTE_SAMPLE").ok().filter(|p| !p.is_empty())) else {
+        return;
+    };
+    let limit: usize = std::env::var("MAGNITUDE_ROUTE_SAMPLE_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    if WRITTEN.fetch_add(1, Ordering::Relaxed) >= limit {
+        return;
+    }
+    let only_layer: Option<usize> = std::env::var("MAGNITUDE_ROUTE_SAMPLE_LAYER").ok().and_then(|v| v.parse().ok());
+    let mut out = String::new();
+    for (row, (&(request, position), token)) in step.rows.iter().zip(&step.tokens).enumerate() {
+        let layers: Vec<String> = step.choices.iter().enumerate()
+            .filter(|(layer, _)| only_layer.is_none_or(|only| only == *layer))
+            .map(|(layer, choices)| {
+                let experts: Vec<String> = choices[row * selected..(row + 1) * selected].iter().map(u32::to_string).collect();
+                format!("{{\"layer\":{layer},\"experts\":[{}]}}", experts.join(","))
+            }).collect();
+        let token = token.map_or_else(|| "null".to_string(), |t| t.to_string());
+        out.push_str(&format!("{{\"step\":{},\"request\":{request},\"position\":{position},\"row\":{row},\"input_token\":{token},\"selected\":{selected},\"layers\":[{}]}}\n", step.sequence, layers.join(",")));
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(out.as_bytes());
     }
 }

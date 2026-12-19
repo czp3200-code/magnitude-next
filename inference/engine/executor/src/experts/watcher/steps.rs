@@ -1783,6 +1783,9 @@ pub(super) struct DecodeLaunch {
     pub(super) rows: usize,
     /// Its rows' requests and positions, the first `rows` ([`Self::placed`]).
     placed: [(RequestId, u64); VERIFY_ROWS as usize],
+    /// Each row's exact input token where the launch carried host tokens
+    /// (`DecodeRow::token`); none of a device-chained row.
+    tokens_in: [Option<u32>; VERIFY_ROWS as usize],
     pub(super) tokens: u64,
     pub(super) guessed: GuessedRows,
 }
@@ -1792,6 +1795,11 @@ impl DecodeLaunch {
     /// load records it at (`RouteRecorder::record`).
     pub(super) fn placed(&self) -> &[(RequestId, u64)] {
         &self.placed[..self.rows]
+    }
+
+    /// Each row's exact input token, rows in order (`tokens_in`).
+    pub(super) fn tokens_in(&self) -> &[Option<u32>] {
+        &self.tokens_in[..self.rows]
     }
 
     /// Its front rows (STEP_FRONT's bits: bit r where row r is a front row),
@@ -1906,8 +1914,12 @@ impl ExpertStep {
             }
         }
         let mut placed = [(RequestId(0), 0); VERIFY_ROWS as usize];
+        let mut tokens_in = [None; VERIFY_ROWS as usize];
         for (at, row) in placed.iter_mut().zip(rows.iter()) {
             *at = (row.request, row.position);
+        }
+        for (at, row) in tokens_in.iter_mut().zip(rows.iter()) {
+            *at = row.token.map(|token| token.0);
         }
         // Every pass runs its exact row in its launch (`AheadOf::new`), so a
         // launch has a sequence, and a row that reads.
@@ -1923,7 +1935,7 @@ impl ExpertStep {
             self.shared.register_step(self.sequence, advance, &verifying[..verifying_requests]);
         }
         self.shared.tell(crate::experts::interest::Told::Began { step: self.sequence, launch: crate::experts::interest::Launched::Decode { rows, padding } });
-        decode.launch = Some(DecodeLaunch { rows: count, placed, tokens: tokens / reading, guessed });
+        decode.launch = Some(DecodeLaunch { rows: count, placed, tokens_in, tokens: tokens / reading, guessed });
         self
     }
 
