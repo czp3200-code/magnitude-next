@@ -3,10 +3,69 @@
 use super::queue::Behind;
 use super::*;
 use crate::programs::SubmittedTarget;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static TARGET_PREFILL_LAUNCH_TRACED: AtomicBool = AtomicBool::new(false);
 static TARGET_VERIFY_LAUNCH_TRACED: AtomicBool = AtomicBool::new(false);
+
+/// Aggregated host timing, logged every 256 finished steps so the host
+/// submission cost is visible without per-step log spam.
+struct HostTimingAgg {
+    steps: AtomicU64,
+    launch_us: AtomicU64,
+    encode_us: AtomicU64,
+    gap_us: AtomicU64,
+    gap_steps: AtomicU64,
+    finish_us: AtomicU64,
+    launch_max_us: AtomicU64,
+    encode_max_us: AtomicU64,
+    gap_max_us: AtomicU64,
+}
+
+static HOST_TIMING_AGG: HostTimingAgg = HostTimingAgg {
+    steps: AtomicU64::new(0),
+    launch_us: AtomicU64::new(0),
+    encode_us: AtomicU64::new(0),
+    gap_us: AtomicU64::new(0),
+    gap_steps: AtomicU64::new(0),
+    finish_us: AtomicU64::new(0),
+    launch_max_us: AtomicU64::new(0),
+    encode_max_us: AtomicU64::new(0),
+    gap_max_us: AtomicU64::new(0),
+};
+
+fn record_host_timing(timing: &TargetHostTiming) {
+    let agg = &HOST_TIMING_AGG;
+    let launch = timing.launch.as_micros() as u64;
+    let encode = timing.encode.as_micros() as u64;
+    agg.launch_us.fetch_add(launch, Ordering::Relaxed);
+    agg.encode_us.fetch_add(encode, Ordering::Relaxed);
+    agg.finish_us
+        .fetch_add(timing.finish.as_micros() as u64, Ordering::Relaxed);
+    agg.launch_max_us.fetch_max(launch, Ordering::Relaxed);
+    agg.encode_max_us.fetch_max(encode, Ordering::Relaxed);
+    if let Some(gap) = timing.selection_to_commit {
+        let gap = gap.as_micros() as u64;
+        agg.gap_us.fetch_add(gap, Ordering::Relaxed);
+        agg.gap_steps.fetch_add(1, Ordering::Relaxed);
+        agg.gap_max_us.fetch_max(gap, Ordering::Relaxed);
+    }
+    let steps = agg.steps.fetch_add(1, Ordering::Relaxed) + 1;
+    if steps % 256 == 0 {
+        let gap_steps = agg.gap_steps.load(Ordering::Relaxed).max(1);
+        eprintln!(
+            "target host timing steps={} launch_avg_us={} launch_max_us={} encode_avg_us={} encode_max_us={} selection_to_commit_avg_us={} selection_to_commit_max_us={} finish_avg_us={}",
+            steps,
+            agg.launch_us.load(Ordering::Relaxed) / steps,
+            agg.launch_max_us.load(Ordering::Relaxed),
+            agg.encode_us.load(Ordering::Relaxed) / steps,
+            agg.encode_max_us.load(Ordering::Relaxed),
+            agg.gap_us.load(Ordering::Relaxed) / gap_steps,
+            agg.gap_max_us.load(Ordering::Relaxed),
+            agg.finish_us.load(Ordering::Relaxed) / steps,
+        );
+    }
+}
 
 /// Host timing of one finished target step. Device execution overlaps the
 /// encode span; the selection gap is time the device may idle between steps.
@@ -1273,6 +1332,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .map(|read| commits.first.saturating_duration_since(read)),
             finish: finished.saturating_duration_since(finish_started),
         };
+        record_host_timing(&timing);
         if self.trace_host_steps {
             eprintln!(
                 "target host step rows={} launch_us={} encode_us={} selection_to_commit_us={} finish_us={}",
