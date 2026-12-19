@@ -91,6 +91,10 @@ pub enum DomainFlight<F: ProgramFamily = NativeFamily> {
 }
 
 impl<F: ProgramFamily> DomainFlight<F> {
+    pub fn is_head(&self) -> bool {
+        matches!(self, Self::Head(_))
+    }
+
     pub fn completion(&mut self) -> &mut dyn Completion {
         match self {
             Self::Target(flight) => flight.completion(),
@@ -111,6 +115,10 @@ pub enum FlightOutcomes {
 
 /// Reserve and submit one group. Submission moves the bindings into the
 /// flight and registers `wake` with its completion; a refusal returns them.
+/// A head flight is the exception: the owner spin-polls its short flight
+/// directly and registers a wake only if it outlives that budget, so the
+/// common path pays neither the completion-waiter thread nor the mailbox
+/// wake between the head finishing and the verify launch.
 pub fn submit_group<F: ProgramFamily>(
     domain: &mut ExecutorDomain<F>,
     bindings: StateBindings,
@@ -118,7 +126,9 @@ pub fn submit_group<F: ProgramFamily>(
     wake: CompletionWake,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
     let mut flight = submit(domain, bindings, group, None)?;
-    flight.completion().notify(wake);
+    if !flight.is_head() {
+        flight.completion().notify(wake);
+    }
     Ok(flight)
 }
 
@@ -133,7 +143,9 @@ pub fn submit_group_provisioned<F: ProgramFamily>(
     wake: CompletionWake,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
     let mut flight = submit(domain, bindings, group, Some(requirements))?;
-    flight.completion().notify(wake);
+    if !flight.is_head() {
+        flight.completion().notify(wake);
+    }
     Ok(flight)
 }
 

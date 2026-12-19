@@ -1532,6 +1532,17 @@ const STEADY_MEMORY_READ_INTERVAL: Duration = Duration::from_millis(250);
 /// selection-to-commit path. Completed resizes and pressure still force one.
 const FULL_STEP_INTERVAL: Duration = Duration::from_millis(20);
 
+/// How long the owner spin-polls a just-submitted head flight before
+/// registering its completion wake and parking. A proposing head flight
+/// measures ~1.7 ms end to end on the reference load, of which ~1.3 ms is
+/// the wait after submission; routing that wait through the completion
+/// waiter thread and the worker mailbox adds two thread wakes between the
+/// head finishing and the verify launch. Polling the device event directly
+/// removes both. A head flight that outlives the budget (a wide block, a
+/// loaded device) registers the wake and parks exactly as before, so
+/// controls are delayed by at most this budget.
+const HEAD_SPIN_BUDGET: Duration = Duration::from_millis(2);
+
 /// What a loaded model's owner holds of its memory between flights
 /// ([`between_flights`]): the expert bank's running resizes, the load's
 /// newly stored measures, and whether new work waits on a real shortage.
@@ -2325,6 +2336,31 @@ impl<F: ProgramFamily> Service<F> {
         loop {
             pipeline = match pipeline {
                 Pipeline::InFlight(round, mut active) => {
+                    // A just-submitted head flight carries no completion
+                    // wake (see `submit_group_provisioned`): spin-poll it
+                    // for a bounded budget and reconcile in this same run
+                    // when it lands, instead of paying the waiter-thread
+                    // and mailbox wakes on the selection-to-commit path.
+                    // One that outlives the budget registers its wake here
+                    // and parks as any other flight does.
+                    if submitted && active.flight.is_head() {
+                        let deadline = Instant::now() + HEAD_SPIN_BUDGET;
+                        while !active.flight.completion().is_complete()
+                            && Instant::now() < deadline
+                        {
+                            for _ in 0..256 {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        if active.flight.completion().is_complete() {
+                            submitted = false;
+                        } else {
+                            active
+                                .flight
+                                .completion()
+                                .notify(self.wakes.completion());
+                        }
+                    }
                     if submitted || !active.flight.completion().is_complete() {
                         // A routine flight-boundary memory probe runs here in
                         // the shadow of the submitted GPU flight rather than
