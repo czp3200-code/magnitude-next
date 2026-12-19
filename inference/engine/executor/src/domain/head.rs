@@ -21,6 +21,31 @@ struct HeadOp<'a> {
     form: DraftForm,
 }
 
+
+/// `MAGNITUDE_TRACE_*` switches, parsed once (consulted per head flight;
+/// `std::env::var` locks and allocates per call).
+struct HeadTraceEnv {
+    draft: bool,
+    flights: bool,
+    detail: bool,
+    launches: bool,
+    min_position: usize,
+}
+
+fn head_trace_env() -> &'static HeadTraceEnv {
+    static ENV: std::sync::OnceLock<HeadTraceEnv> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| HeadTraceEnv {
+        draft: head_trace_env().draft,
+        flights: head_trace_env().flights,
+        detail: std::env::var_os("MAGNITUDE_TRACE_HEAD_DETAIL").is_some(),
+        launches: std::env::var_os("MAGNITUDE_TRACE_HEAD_LAUNCHES").is_some(),
+        min_position: std::env::var("MAGNITUDE_TRACE_HEAD_MIN_POSITION")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0),
+    })
+}
+
 impl<'a> HeadOp<'a> {
     fn from_operation(operation: &'a Operation) -> Option<Self> {
         let Operation::Head {
@@ -157,7 +182,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             steps = steps.max(head.proposals.len());
             heads.push(head);
         }
-        if std::env::var_os("MAGNITUDE_TRACE_DRAFT").is_some() {
+        if head_trace_env().draft {
             for head in &heads {
                 eprintln!(
                     "draft transaction request={:?} position={} proposals={} entry={:?}",
@@ -292,12 +317,9 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         );
         // A single proposing flight supplies kernel attribution without
         // making every served step pay launch-detail tracing overhead.
-        let trace_position = std::env::var("MAGNITUDE_TRACE_HEAD_MIN_POSITION")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
+        let trace_position = head_trace_env().min_position;
         let trace_launches = steps > 0
-            && std::env::var_os("MAGNITUDE_TRACE_HEAD_LAUNCHES").is_some()
+            && head_trace_env().launches
             && heads.iter().any(|head| head.position >= trace_position);
         self.launch_head(inputs, &store, metadata, steps, trace_launches, bindings, entered_submit)
     }
@@ -881,7 +903,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 .collect()
                 .map_err(|error| DomainError::Input(error.to_string()))?;
             let mut entries = BTreeMap::<String, (usize, f64)>::new();
-            let detail = std::env::var_os("MAGNITUDE_TRACE_HEAD_DETAIL").is_some();
+            let detail = head_trace_env().detail;
             let mut attention_layer = 0;
             for submission in submissions {
                 for launch in submission.launches {
@@ -912,7 +934,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
                 eprintln!("  {entry}: {ms:.3} ms across {launches} launches");
             }
         }
-        if std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some() {
+        if head_trace_env().flights {
             let ms = |d: Duration| d.as_secs_f64() * 1000.0;
             eprintln!(
                 "flight head duration_ms={:.3} pre_submit_ms={:.3} prep_ms={:.3} queue_ms={:.3} wait_ms={:.3} requests={:?}",
@@ -977,7 +999,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
             "invariant violated: a head flight's selections differ from its steps and slots"
         );
         let passes = core.batch().passes();
-        if std::env::var_os("MAGNITUDE_TRACE_DRAFT").is_some() {
+        if head_trace_env().draft {
             for (slot, (request, _, proposals)) in requests.iter().enumerate() {
                 eprintln!(
                     "draft proposals request={request:?} {:?}",
