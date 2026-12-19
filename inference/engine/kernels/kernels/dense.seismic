@@ -633,7 +633,6 @@ projection dense for cuda:
     where (BLOCKS == 1 or (SERVED == 1 and ((INT8 == 1 and each(W, N == 0 or dense_bytes(W) != 2) and (each(W, N == 0 or form(W, INT8) == 1) or each(W, N == 0 or (form(W, INT8) == 0 and dense_bytes(W) > 0)))) or (INT8 == 0 and each(W, dense_bytes(W) > 0) and (each(W, N == 0 or dense_bytes(W) == 2) or each(W, N == 0 or dense_bytes(W) != 2)))) and BLOCKS2_LAYOUT <= HALF_SM_SHARED))
     where (STAGING == 0 or PARTED == 0)
     where (RESIDENCY != 2 or each(W, form(W, GEMV_RECORDS) == 0))
-    where (RESIDENCY16 != 2 or each(W, form(W, GEMV_RECORDS) == 0))
     where (G == 1 or (N % 16 == 0 and INT8 == 0 and OPERAND == 0 and each(W, operands(W) == 0))) for single
     scratch staged bytes (M * K * 2) when ORDERED_ALL == 1 and PUBLISHED == 0 and M > VERIFY_ROWS for rms
     scratch staged bytes (M * K * 2) when ORDERED_ANY == 1 and ORDERED_ALL == 0 and (M > 1 or ORDERED_SHARED_ROW_FITS_ALWAYS == 0) and ORDERED_INBLOCK_ALWAYS == 0 for rms
@@ -716,14 +715,16 @@ projection dense for cuda:
         shared_bytes (SHARED_ROW_FITS * PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2)
     launch gemv16 when ORDERED_ANY == 0 and M > 8 and M <= GEMV_ROWS and PLANES == 0:
         # The verify band (9..16 rows) tunes residency over unstated (0)
-        # or sharing an SM among up to 1 or 2 blocks; it used to hardcode
-        # an unstated grid at residency 1, which pinned KSPLIT > 1 forms
-        # to one block per SM through the top named barrier id and never
-        # let the tuner measure the alternative. The default stays 1,
-        # unlike `gemv`: at two row bands the accumulators double, so
-        # stating 2 blocks per SM squeezes registers exactly where this
-        # band is heaviest. The tuner may still measure 0 and 2.
-        params (RESIDENCY16 in [0, 1, 2] default 1)
+        # or stating 1 block per SM; it used to hardcode an unstated grid
+        # at residency 1, which pinned KSPLIT > 1 forms to one block per
+        # SM through the top named barrier id and never let the tuner
+        # measure the alternative. Residency 2 is pruned, unlike `gemv`:
+        # at two row bands the accumulators double, so stating 2 blocks
+        # per SM squeezes registers exactly where this band is heaviest.
+        # Measured on RTX 3090 Ti (Qwen4-35B-A3B IQ4_XS, 256K + draft):
+        # default 2 regressed 159.5 to 131 tok/s; default 1 with 2 still
+        # tunable recovered only to 147-149, so 2 leaves the domain.
+        params (RESIDENCY16 in [0, 1] default 1)
         reads (INT8, STAGING)
         alike (gemv)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)), 1, G)
