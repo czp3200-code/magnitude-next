@@ -8,6 +8,43 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static TARGET_PREFILL_LAUNCH_TRACED: AtomicBool = AtomicBool::new(false);
 static TARGET_VERIFY_LAUNCH_TRACED: AtomicBool = AtomicBool::new(false);
 
+/// The `MAGNITUDE_TRACE_*` switches this file reads, parsed once: they are
+/// consulted on every target submission/finish, and `std::env::var` locks
+/// and allocates per call. Set them before process start; later changes to
+/// the environment are not picked up.
+struct TraceEnv {
+    prefill_min_position: usize,
+    prefill_launches: bool,
+    verify_min_position: usize,
+    verify_launches: bool,
+    detail_submissions: bool,
+    flights: bool,
+    block_rows: Option<String>,
+}
+
+fn trace_env() -> &'static TraceEnv {
+    static TRACE_ENV: std::sync::OnceLock<TraceEnv> = std::sync::OnceLock::new();
+    TRACE_ENV.get_or_init(|| {
+        let position = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0)
+        };
+        TraceEnv {
+            prefill_min_position: position("MAGNITUDE_TRACE_TARGET_PREFILL_MIN_POSITION"),
+            prefill_launches: std::env::var_os("MAGNITUDE_TRACE_TARGET_PREFILL_LAUNCHES").is_some(),
+            verify_min_position: position("MAGNITUDE_TRACE_TARGET_VERIFY_MIN_POSITION"),
+            verify_launches: std::env::var_os("MAGNITUDE_TRACE_TARGET_VERIFY_LAUNCHES").is_some(),
+            detail_submissions: std::env::var("MAGNITUDE_TRACE_TARGET_DETAIL").as_deref()
+                == Ok("submissions"),
+            flights: std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some(),
+            block_rows: std::env::var_os("MAGNITUDE_TRACE_TARGET_BLOCK_ROWS")
+                .map(|rows| rows.to_string_lossy().into_owned()),
+        }
+    })
+}
+
 /// Aggregated host timing, logged every 256 finished steps so the host
 /// submission cost is visible without per-step log spam.
 struct HostTimingAgg {
@@ -141,26 +178,19 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         &self,
         operations: &[Operation],
     ) -> Option<seismic::SubmissionTrace> {
-        let trace_position = std::env::var("MAGNITUDE_TRACE_TARGET_PREFILL_MIN_POSITION")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
-        let trace_prefill = std::env::var_os("MAGNITUDE_TRACE_TARGET_PREFILL_LAUNCHES").is_some()
+        let env = trace_env();
+        let trace_prefill = env.prefill_launches
             && operations.iter().any(|operation| {
                 matches!(operation, Operation::Forward { position, kind: WorkKind::Prefill, .. }
-                    if *position >= trace_position)
+                    if *position >= env.prefill_min_position)
             });
-        let verify_position = std::env::var("MAGNITUDE_TRACE_TARGET_VERIFY_MIN_POSITION")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(0);
-        let trace_verify = std::env::var_os("MAGNITUDE_TRACE_TARGET_VERIFY_LAUNCHES").is_some()
+        let trace_verify = env.verify_launches
             && operations.iter().any(|operation| {
                 matches!(operation, Operation::Forward {
                     position,
                     kind: WorkKind::Verify | WorkKind::Decode,
                     ..
-                } if *position >= verify_position)
+                } if *position >= env.verify_min_position)
             });
         let traced = if trace_prefill && !TARGET_PREFILL_LAUNCH_TRACED.swap(true, Ordering::Relaxed)
         {
@@ -172,7 +202,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         if let Some(traced) = traced {
             match self.domain.device().trace_submissions(
-                if std::env::var("MAGNITUDE_TRACE_TARGET_DETAIL").as_deref() == Ok("submissions") {
+                if trace_env().detail_submissions {
                     seismic::TraceDetail::Submissions
                 } else {
                     seismic::TraceDetail::Launches
@@ -1036,7 +1066,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let finish_started = Instant::now();
         let physical_duration = finish_started.saturating_duration_since(flight.runnable);
         let timed = self.timed(flight.epoch.filter(|_| !cold_prep));
-        if std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some() {
+        if trace_env().flights {
             eprintln!(
                 "flight target duration_ms={:.3} requests={:?}",
                 physical_duration.as_secs_f64() * 1000.0,
@@ -1092,8 +1122,8 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         // Which rows are front rows, as the batch packed them: each leaves
         // its request's rows for its outcome's `front`.
         let front_rows = upload.front.to_vec();
-        if let Some(rows) = std::env::var_os("MAGNITUDE_TRACE_TARGET_BLOCK_ROWS") {
-            self.trace_block_rows(&rows.to_string_lossy(), batch.actual_rows())
+        if let Some(rows) = &trace_env().block_rows {
+            self.trace_block_rows(rows, batch.actual_rows())
                 .map_err(DomainError::invariant)?;
         }
         let selected = if upload.select_rows.is_empty() {
@@ -1579,13 +1609,10 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         };
         let appends = SlotAppends::of(&self.target_store, advance);
         let mut rows = Vec::with_capacity(tokens.len());
+        let env = trace_env();
         let audit_history = matches!(kind, WorkKind::Verify | WorkKind::Decode)
-            && std::env::var_os("MAGNITUDE_TRACE_TARGET_VERIFY_LAUNCHES").is_some()
-            && *position
-                >= std::env::var("MAGNITUDE_TRACE_TARGET_VERIFY_MIN_POSITION")
-                    .ok()
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .unwrap_or(0)
+            && env.verify_launches
+            && *position >= env.verify_min_position
             && !TARGET_VERIFY_LAUNCH_TRACED.load(Ordering::Relaxed);
         for (index, token) in tokens.iter().enumerate() {
             let coordinates = *coordinates
