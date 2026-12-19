@@ -12,7 +12,7 @@ use seismic_compiler::errors::ExecutionError;
 use seismic_compiler::graph_cost::GraphCensus;
 use seismic_native_target::{NativeCompilationError, ProgramStatistic, StatisticValue};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 // cuFuncGetAttribute / cuFuncSetAttribute keys.
@@ -1780,6 +1780,7 @@ impl DirectGraphBuilder {
         Ok(DirectGraph {
             exec,
             launched,
+            idle_known: AtomicBool::new(true),
             marks: self.rest.map(GraphMarks::new),
             graph: self.graph,
             uploads: self.uploads,
@@ -1829,6 +1830,11 @@ pub struct DirectGraph {
     /// whether its last launch completed, before which no update of it is
     /// made without waiting.
     launched: Event,
+    /// Cached `launched` completion: set when a query observes it complete
+    /// (or before any launch), cleared by every launch path before the
+    /// driver call, so steady-state `idle()` checks in graph choice cost
+    /// no `cuEventQuery` per candidate instance per segment.
+    idle_known: AtomicBool,
     /// The graph's mark nodes, where it has any.
     marks: Option<GraphMarks>,
     /// The graph `exec` was instantiated from, whose nodes name the
@@ -1927,7 +1933,21 @@ impl DirectGraph {
     /// Whether every launch of the graph queued so far completed: an update
     /// of it then waits for nothing. Its fault where the context faulted.
     pub fn idle(&self) -> Result<bool, ExecutionError> {
-        self.launched.query().map_err(submission)
+        if self.idle_known.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let idle = self.launched.query().map_err(submission)?;
+        if idle {
+            self.idle_known.store(true, Ordering::Release);
+        }
+        Ok(idle)
+    }
+
+    /// Forget cached idleness: called by every launch path before the
+    /// driver launch, so an outcome-unknown launch never leaves a stale
+    /// idle claim behind.
+    fn mark_launched(&self) {
+        self.idle_known.store(false, Ordering::Release);
     }
 
     /// Bind `launch` at node `node` (by order of addition) for every launch
@@ -2895,6 +2915,7 @@ impl DirectBatch {
         // while an ambiguous driver-call error quarantines the exec and
         // the permit (see `dispose_failed_replay_launch`), exactly as the
         // whole-step path treats `OutcomeUnknown`.
+        graph.mark_launched();
         if let Err(err) = graph.exec.raw().launch_with_outcome(&self.stream) {
             let failed = dispose_failed_replay_launch(
                 err,
@@ -3055,6 +3076,7 @@ impl DirectBatch {
                 "invalid whole-step issuance phase before GraphLaunch".into(),
             )));
         }
+        graph.mark_launched();
         match graph.exec.raw().launch_with_outcome(&stream) {
             Ok(()) => {
                 // --- GPU graph is now in flight (may be parked at start_gate). ---
@@ -3081,6 +3103,10 @@ impl DirectBatch {
                     "injected post-launch event record failure on whole-step graph".into(),
                 ));
             }
+            // Record the graph's own launched event (as `replay` does) so
+            // `idle()` after a whole-step launch observes this launch, not
+            // a stale earlier one.
+            graph.launched.record(&stream).map_err(submission)?;
             if let Some(done) = &issued.done_event {
                 done.record(&stream).map_err(submission)?;
             }
