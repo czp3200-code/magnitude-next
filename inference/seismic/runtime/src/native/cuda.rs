@@ -1351,7 +1351,11 @@ fn replay_segment(
         || collect_segment_deps(list, keys, &segment.calls),
         // The graph's launches, in the order its nodes were added, bound to
         // this run's storage and run where encoded, unless they bind what
-        // they bound before; then its words, to this run's.
+        // they bound before; then its words, to this run's. The stamps'
+        // identity rides in `word_bound` (`shaped`), so a sampled run whose
+        // launches already match arrives as `WordsOnly` and must still
+        // re-sample: otherwise its marks keep stamping the previous run's
+        // events (and an unsampled run never resets them to rest).
         |graph, update| {
             if update == ReplayUpdate::Launches {
                 bind_launches(device, graph, list, keys, &segment.calls, encoded)?;
@@ -1360,15 +1364,15 @@ fn replay_segment(
             for (index, &(word, value)) in segment.words.iter().enumerate() {
                 graph.bind_word(index, word, value).map_err(CallError::Execution)?;
             }
-            Ok(())
+            sample_stamps(graph, list, keys, &segment.calls)
         },
         |graph| batch.replay(graph).map_err(CallError::Execution),
     )
 }
 
 /// Bind `graph`'s launches, in the order its nodes were added, to the run
-/// of `calls` of `list`: its storage, each run where encoded, and the
-/// stamps of a sampled run at its marks.
+/// of `calls` of `list`: its storage, each run where encoded. Its marks'
+/// stamps are `sample_stamps`, run on every update kind.
 fn bind_launches(
     device: &seismic_cuda::Device,
     graph: &mut DirectGraph,
@@ -1414,6 +1418,19 @@ fn bind_launches(
     })
     .map_err(CallError::Execution)?;
     assert_eq!(node, graph.nodes(), "a shape's launches are its graph's nodes");
+    Ok(())
+}
+
+/// Have `graph`'s marks stamp this run's stamps, or none (resetting them to
+/// the graph's own rest events). Run on `WordsOnly` updates too: the stamps'
+/// identity is part of `word_bound`, so a change of sampled run is exactly
+/// what brings a launch-matching graph here.
+fn sample_stamps(
+    graph: &mut DirectGraph,
+    list: &impl DispatchList,
+    keys: &ReplayKeys<'_>,
+    calls: &Range<usize>,
+) -> Result<(), CallError> {
     let stamped = keys.stamps(list, calls).into_iter().map(|stamp| (cuda_stamps(stamp), stamp.mark));
     graph.sample(&stamped.collect::<Vec<_>>()).map_err(CallError::Execution)
 }
@@ -1546,8 +1563,10 @@ fn launch(batch: &mut DirectBatch, list: &impl DispatchList, calls: Range<usize>
 /// parameter a replay sets (the run's plan, its launches' functions, geometry
 /// and words; the launches it encodes; each buffer's `(identity, offset,
 /// extent, address)` and scalar-slot identity; the upload mirror's identities,
-/// addresses, and bytes; the stamps' monotonic identities), `word_bound`
-/// holding `(identity, address, value)` per timeline-word node, and `deps`
+/// addresses, and bytes), `word_bound` holding `(identity, address, value)`
+/// per timeline-word node and then the stamps' identity — a sampled run's
+/// fresh stamps then cost only a `WordsOnly` update (word nodes plus
+/// `sample_stamps`), never a launch rebind — and `deps`
 /// holding deduplicated non-owning weak dependencies for every referenced
 /// resource.
 fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>, encoded: &[Vec<bool>], words: &[(&HostWord, u32)]) -> Shaped {
@@ -1576,11 +1595,11 @@ fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>,
         extend_buffer_bindings(list, calls.clone(), &mut launch_bound, |_| {});
     }
     let stamps = keys.stamps(list, calls);
-    launch_bound.push(stamps.first().map_or(0, |stamp| cuda_stamps(stamp).identity()));
-    let word_bound = words
+    let mut word_bound = words
         .iter()
         .flat_map(|&(word, value)| [word.identity(), word.device_address(), u64::from(value)])
-        .collect();
+        .collect::<Vec<_>>();
+    word_bound.push(stamps.first().map_or(0, |stamp| cuda_stamps(stamp).identity()));
     // `DirectGraph::recorded_bound()` is false: weak dependencies are collected
     // lazily inside `replay_with_deps` only when `needs_update` is true,
     // keeping Tier-1 hits free of `Weak` refcount cloning and `HashSet` work.

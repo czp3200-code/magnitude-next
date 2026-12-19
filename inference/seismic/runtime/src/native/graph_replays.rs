@@ -172,9 +172,10 @@ impl<G> Default for Replays<G> {
 
 /// One graph a submission replays: its shape's key, the launch parameters it
 /// binds there (every buffer identity/offset/extent/address its launches take,
-/// plus plan, encoded mask and stamps on CUDA; none on a backend whose graphs
+/// plus plan and encoded mask on CUDA; none on a backend whose graphs
 /// hold no parameter), any timeline-word bindings (`word_bound`, empty on
-/// backends without in-graph word nodes) that can be updated cheaply without
+/// backends without in-graph word nodes; on CUDA it also carries the stamps'
+/// identity) that can be updated cheaply without
 /// rebinding launches, and non-owning weak dependencies (`deps`) for every
 /// resource referenced by those bindings.
 pub(crate) struct Shaped {
@@ -406,21 +407,41 @@ impl GraphBinding {
         }
     }
 
+    // Slice equality first: it rejects most candidates without scanning
+    // every weak dependency's strong count in `is_live`.
     fn matches_exact(&self, launch_target: &[u64], word_target: &[u64]) -> bool {
         matches!(
             self,
             Self::Bound { launch, word, .. }
-                if self.is_live()
-                    && launch.as_slice() == launch_target
+                if launch.as_slice() == launch_target
                     && word.as_slice() == word_target
+                    && self.is_live()
         )
     }
 
     fn matches_launch(&self, launch_target: &[u64]) -> bool {
         matches!(
             self,
-            Self::Bound { launch, .. } if self.is_live() && launch.as_slice() == launch_target
+            Self::Bound { launch, .. } if launch.as_slice() == launch_target && self.is_live()
         )
+    }
+
+    /// The update a replay binding `(launch_target, word_target)` needs, or
+    /// `None` where it binds exactly that already: one pass over the slices
+    /// and at most one `is_live` scan, where `matches_exact` then
+    /// `matches_launch` scanned both twice.
+    fn update_kind(&self, launch_target: &[u64], word_target: &[u64]) -> Option<ReplayUpdate> {
+        let Self::Bound { launch, word, .. } = self else {
+            return Some(ReplayUpdate::Launches);
+        };
+        if launch.as_slice() != launch_target || !self.is_live() {
+            return Some(ReplayUpdate::Launches);
+        }
+        if word.as_slice() == word_target {
+            None
+        } else {
+            Some(ReplayUpdate::WordsOnly)
+        }
     }
 }
 
@@ -452,6 +473,18 @@ struct Instance<G> {
     /// evicted by [`Replays::fit_to`] or concurrently mutated on
     /// `!G::updates_in_flight()` backends.
     checked_out: usize,
+}
+
+impl<G> Instance<G> {
+    /// How worth keeping its current binding is, least first: a graph whose
+    /// binding is dead or unbound (it must be rebound before any replay
+    /// anyway) is stolen before a live-bound one, an unprotected one before
+    /// a protected one, ties by LRU (`used`). Stealing destroys the binding,
+    /// so Tier 3 takes the graph whose binding is worth least, not merely
+    /// the least recently used.
+    fn victim_key(&self) -> (bool, bool, u64) {
+        (self.bound.is_live(), self.protection > 0, self.used)
+    }
 }
 
 /// Result of matching a submission's runs against kept graphs.
@@ -976,7 +1009,8 @@ impl<G: RecordedGraph> Replays<G> {
     /// 2. Match on `launch_bound` alone among idle, untaken graphs -> only
     ///    timeline-word nodes are updated (`ReplayUpdate::WordsOnly`), skipping
     ///    kernel parameter rebinding.
-    /// 3. LRU fallback among remaining idle, untaken graphs.
+    /// 3. Fallback among remaining idle, untaken graphs, stealing the
+    ///    binding worth least (`Instance::victim_key`).
     fn choose(entries: &mut ReplayEntries<G>, graphs: &[Shaped]) -> Result<Chosen, CallError> {
         entries.clock += 1;
         let clock = entries.clock;
@@ -1024,7 +1058,7 @@ impl<G: RecordedGraph> Replays<G> {
                     Some(&cached) => cached,
                     None => {
                         let picked = entries.graphs.get_mut(key).and_then(|replay| {
-                            let best = replay.graphs.iter_mut().min_by_key(|instance| instance.used)?;
+                            let best = replay.graphs.iter_mut().min_by_key(|instance| instance.victim_key())?;
                             best.used = clock;
                             Some(best.identity)
                         });
@@ -1087,7 +1121,9 @@ impl<G: RecordedGraph> Replays<G> {
                     taken.into_iter().map(|id| id.expect("all runs matched")).collect(),
                 ));
             }
-            // Tier 3: LRU fallback among remaining idle, untaken graphs.
+            // Tier 3: fallback among remaining idle, untaken graphs, stealing
+            // the binding worth least (dead/unbound, then unprotected, then
+            // LRU) so a live, protected binding survives a one-use run.
             let mut tier3_assigned: HashMap<(&[u64], &[u64], &[u64]), Option<u64>> = HashMap::new();
             for index in 0..graphs.len() {
                 if taken[index].is_some() {
@@ -1102,13 +1138,17 @@ impl<G: RecordedGraph> Replays<G> {
                         let mut picked = None;
                         if let Some(replay) = entries.graphs.get_mut(key) {
                             let mut free: Option<&mut Instance<G>> = None;
+                            let mut free_key = (true, true, u64::MAX);
                             for instance in replay.graphs.iter_mut() {
                                 if !taken_ids.contains(&instance.identity)
                                     && instance.checked_out == 0
                                     && instance.graph.idle()?
-                                    && free.as_ref().is_none_or(|best| instance.used < best.used)
                                 {
-                                    free = Some(instance);
+                                    let victim = instance.victim_key();
+                                    if free.is_none() || victim < free_key {
+                                        free_key = victim;
+                                        free = Some(instance);
+                                    }
                                 }
                             }
                             if let Some(instance) = free {
@@ -1192,13 +1232,7 @@ impl<G: RecordedGraph> Replays<G> {
             .expect("a submission replays only graphs chosen for it");
         instance.used = clock;
         let before = instance.graph.census();
-        let needs_update = !instance.bound.matches_exact(&shaped.launch_bound, &shaped.word_bound);
-        if needs_update {
-            let kind = if instance.bound.matches_launch(&shaped.launch_bound) {
-                ReplayUpdate::WordsOnly
-            } else {
-                ReplayUpdate::Launches
-            };
+        if let Some(kind) = instance.bound.update_kind(&shaped.launch_bound, &shaped.word_bound) {
             // Mark unbound while mutating; on mid-update error, discard the
             // mutated instance completely so no future replay observes
             // half-updated state.
@@ -2060,6 +2094,66 @@ mod tests {
             1,
             "64 identical unmatched runs must query idle() once, not O(R^2)"
         );
+    }
+
+    /// Tier 3 steals the binding worth least — dead-bound first, then
+    /// unprotected, then LRU — not merely the least recently used, so a
+    /// one-use run does not destroy a live, protected binding.
+    #[test]
+    fn tier3_steals_dead_then_unprotected_before_protected_lru() {
+        let replays = Replays::<Graph<false>>::default();
+        let budget = GraphCensus { graphs: 3, launches: 12, arguments: 192, largest: 16 };
+        submit(&replays, &[shaped(0, 1), shaped(0, 2), shaped(0, 3)], budget, |_| ());
+        let bound_launches = |replays: &Replays<Graph<false>>| {
+            let entries = replays.entries.lock().unwrap();
+            let mut launches = entries.graphs[&[0][..]]
+                .graphs
+                .iter()
+                .map(|instance| match &instance.bound {
+                    GraphBinding::Bound { launch, .. } => launch[0],
+                    GraphBinding::Unbound => 0,
+                })
+                .collect::<Vec<_>>();
+            launches.sort_unstable();
+            launches
+        };
+        // [1] live+protected but oldest, [2] live+unprotected, [3]
+        // dead-bound+protected and newest: the dead binding goes first.
+        {
+            let mut entries = replays.entries.lock().unwrap();
+            for instance in entries.graphs.get_mut(&[0][..]).unwrap().graphs.iter_mut() {
+                let GraphBinding::Bound { launch, deps, .. } = &mut instance.bound else {
+                    unreachable!("recorded graphs are bound")
+                };
+                match launch[0] {
+                    1 => (instance.used, instance.protection) = (1, MAX_REUSE_PROTECTION),
+                    2 => (instance.used, instance.protection) = (50, 0),
+                    _ => {
+                        (instance.used, instance.protection) = (99, MAX_REUSE_PROTECTION);
+                        *deps = vec![Arc::downgrade(&(Arc::new(()) as OwnedDep))];
+                    }
+                }
+            }
+        }
+        submit(&replays, &[shaped(0, 4)], budget, |_| ());
+        assert_eq!(bound_launches(&replays), vec![1, 2, 4], "dead-bound graph stolen first");
+        // Now [2] is the only unprotected binding; it goes before the older
+        // protected [1] despite being more recently used.
+        {
+            let mut entries = replays.entries.lock().unwrap();
+            for instance in entries.graphs.get_mut(&[0][..]).unwrap().graphs.iter_mut() {
+                let GraphBinding::Bound { launch, .. } = &instance.bound else {
+                    unreachable!("recorded graphs are bound")
+                };
+                match launch[0] {
+                    1 => (instance.used, instance.protection) = (1, MAX_REUSE_PROTECTION),
+                    2 => (instance.used, instance.protection) = (50, 0),
+                    _ => (instance.used, instance.protection) = (99, MAX_REUSE_PROTECTION),
+                }
+            }
+        }
+        submit(&replays, &[shaped(0, 5)], budget, |_| ());
+        assert_eq!(bound_launches(&replays), vec![1, 4, 5], "unprotected graph stolen before protected LRU");
     }
 
     /// Monotonic timeline-word value changes (`word_bound` incrementing every
