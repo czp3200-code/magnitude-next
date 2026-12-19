@@ -12,8 +12,7 @@ use crate::experts::interest::Judged;
 use crate::experts::reuse::StepKeys;
 use crate::planning::RegionWords;
 use magnitude_kernels::constants::VERIFY_ROWS;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// One decode-form step's routes (a decode step's, or a prompt chunk's of
 /// at most `VERIFY_ROWS` rows).
@@ -133,12 +132,6 @@ pub(super) struct RouteRecorder {
     routing: Vec<Words>,
     /// Whether each streamed layer belongs to a separate draft model.
     draft: Vec<bool>,
-    /// Per layer, whether it is whole: its route writes no routing
-    /// record, so there is nothing to trace of it (the same skip
-    /// `Telemetry::records` makes). Reading it anyway asserted on
-    /// another step's record and killed the worker on its first
-    /// recorded step of a mostly-resident load.
-    whole: Arc<[AtomicBool]>,
     words: RegionWords,
     recorded: Mutex<RecordedRoutes>,
 }
@@ -146,11 +139,10 @@ pub(super) struct RouteRecorder {
 impl RouteRecorder {
     /// The recorder of `layers`, of records shaped by `words` and `selected`
     /// choices a row.
-    pub(super) fn of(layers: &[Layer], words: RegionWords, selected: usize, whole: Arc<[AtomicBool]>) -> Self {
+    pub(super) fn of(layers: &[Layer], words: RegionWords, selected: usize) -> Self {
         Self {
             routing: layers.iter().map(|layer| layer.routing.clone()).collect(),
             draft: layers.iter().map(|layer| layer.draft).collect(),
-            whole,
             words,
             recorded: Mutex::new(RecordedRoutes { selected, ..RecordedRoutes::default() }),
         }
@@ -168,7 +160,7 @@ impl RouteRecorder {
                 self.routing
                     .iter()
                     .enumerate()
-                    .map(|(layer, routing)| (!self.draft[layer] && !self.whole[layer].load(Ordering::Acquire)).then(|| RoutingRecord::copy(owned, routing, self.words)))
+                    .map(|(layer, routing)| (!self.draft[layer]).then(|| RoutingRecord::copy(owned, routing, self.words)))
                     .collect::<Vec<_>>()
             })
             .expect("a completing step owns its routing records");

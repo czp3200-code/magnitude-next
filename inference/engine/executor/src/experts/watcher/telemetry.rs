@@ -2759,7 +2759,7 @@ impl Telemetry {
         let whole: Arc<[AtomicBool]> = Arc::from(layers.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>());
         Self {
             keys: super::routes::KeyRecords::of(layers, extents.words, extents.selected),
-            routes: extents.recording.then(|| super::routes::RouteRecorder::of(layers, extents.words, extents.selected, Arc::clone(&whole))),
+            routes: extents.recording.then(|| super::routes::RouteRecorder::of(layers, extents.words, extents.selected)),
             stands,
             ranking,
             routing: Routing {
