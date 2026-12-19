@@ -33,7 +33,18 @@ export default defineConfig({
   },
   // `bun run dev` serves the browser app against the development service started by the desktop dev app or `magnitude serve`.
   server: {
-    proxy: Object.fromEntries(["/rpc", "/health", "/inference", "/auth"].map(path => [path, { target: process.env.MAGNITUDE_DEV_SERVICE ?? "http://127.0.0.1:11101", changeOrigin: false }])),
+    proxy: {
+      ...Object.fromEntries(["/rpc", "/health", "/inference", "/auth"].map(path => [path, { target: process.env.MAGNITUDE_DEV_SERVICE ?? "http://127.0.0.1:11101", changeOrigin: false }])),
+      // Monitor panel fetches /api/v1/* same-origin; proxy to the service and
+      // inject the management token (dev only, set MAGNITUDE_DEV_MANAGEMENT_TOKEN).
+      "/api": {
+        target: process.env.MAGNITUDE_DEV_SERVICE ?? "http://127.0.0.1:11101",
+        changeOrigin: false,
+        headers: process.env.MAGNITUDE_DEV_MANAGEMENT_TOKEN
+          ? { authorization: `Bearer ${process.env.MAGNITUDE_DEV_MANAGEMENT_TOKEN}` }
+          : undefined,
+      },
+    },
   },
   build: {
     outDir: "dist",
