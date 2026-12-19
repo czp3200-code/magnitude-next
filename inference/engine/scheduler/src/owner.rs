@@ -9,7 +9,7 @@
 use super::{
     domain::{
         DomainFlight, ExecutorDomain, FlightOutcomes, OperationGroup, ResumeState, finish, group,
-        requirements, submit_group,
+        requirements, submit_group_provisioned,
     },
     policy::{
         AvailabilityEpoch, Operation as ScheduledOperation, Phase, Scheduler, Selection,
@@ -30,7 +30,7 @@ use super::{
     worker::{Reread, Wakes},
 };
 use magnitude_executor::{
-    BankResize, BankResized, BankStep, BankTier, DomainError, Followed, LoadMeasures, InvariantError,
+    BankResize, BankResized, BankStep, BankTier, DomainError, DomainRequirements, Followed, LoadMeasures, InvariantError,
     MemoryReading, StateBytes, StoreAllocation, NativeFamily, SizingTerm, SizingTerms,
     Operation, Outcome, PendingOperationOutcome, PhysicalDecision,
     ProgramFamily, RequestId, ResourceKind, ResourcePlan, StateBindings, SubmitError,
@@ -1340,8 +1340,9 @@ enum Pipeline<F: ProgramFamily> {
 
 /// How provisioning a group ended.
 enum Provisioned {
-    /// The group fits: submit it.
-    Fits(OperationGroup),
+    /// The group fits: submit it with the requirements its provisioning
+    /// derived, so reservation does not provision a second time.
+    Fits(OperationGroup, DomainRequirements),
     /// Capacity fits the leading operations: submit them first.
     Split(OperationGroup, OperationGroup),
     /// It waits on memory: its requests wait.
@@ -1573,11 +1574,15 @@ impl BetweenFlights {
     /// has elapsed since the last reading. External pressure, completed resizes,
     /// and owed readings still force a read inside `observe_memory`.
     fn boundary_read_due(&self, holdings: u64, allow_steady: bool) -> bool {
-        let steady_due = allow_steady
-            && self
-                .last_read_at
-                .is_none_or(|at| at.elapsed() >= STEADY_MEMORY_READ_INTERVAL);
-        self.last_read_holdings != Some(holdings) || steady_due
+        // Holdings move on our own allocations, which the ledgers already
+        // account for; the OS read exists for external change, so it is
+        // interval-bound however often holdings move. Pressure, owed
+        // readings, and completed resizes still force a read inside
+        // `observe_memory`.
+        let interval_elapsed = self
+            .last_read_at
+            .is_none_or(|at| at.elapsed() >= STEADY_MEMORY_READ_INTERVAL);
+        interval_elapsed && (self.last_read_holdings != Some(holdings) || allow_steady)
     }
 }
 
@@ -3593,8 +3598,8 @@ impl<F: ProgramFamily> Service<F> {
             if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_prov) {
                 trace.provision += t.elapsed();
             }
-            let group_ = match provisioned {
-                Ok(Provisioned::Fits(group_)) => group_,
+            let (group_, requirements) = match provisioned {
+                Ok(Provisioned::Fits(group_, requirements)) => (group_, requirements),
                 Ok(Provisioned::Split(leading, trailing)) => {
                     submit_retries = 0;
                     submit_exhausted.clear();
@@ -3643,7 +3648,7 @@ impl<F: ProgramFamily> Service<F> {
             } else {
                 self.pre_submit = None;
             }
-            match submit_group(&mut self.domain, bindings, &group_, self.wakes.completion()) {
+            match submit_group_provisioned(&mut self.domain, bindings, &group_, requirements, self.wakes.completion()) {
                 Ok(flight) => {
                     let mut prefix_uses = Vec::new();
                     let requests = group_
@@ -3775,7 +3780,7 @@ impl<F: ProgramFamily> Service<F> {
         round: &mut Round,
         group_: OperationGroup,
     ) -> Result<Provisioned, RequestError> {
-        let short = |current: &Result<(), DomainError>| matches!(current, Err(DomainError::Capacity(_)));
+        let short = |current: &Result<DomainRequirements, DomainError>| matches!(current, Err(DomainError::Capacity(_)));
         let mut group_ = group_;
         let mut current = self.fits(bindings, round, &group_);
         // Retained prefixes never make the stores grow past the workload
@@ -3824,7 +3829,7 @@ impl<F: ProgramFamily> Service<F> {
         // round. They leave it now, ready, so the relief may preempt them,
         // the lowest value first, and a growth never waits on requests that
         // may themselves be waiting on it.
-        let growth = |current: &Result<(), DomainError>| {
+        let growth = |current: &Result<DomainRequirements, DomainError>| {
             matches!(current, Err(DomainError::Capacity(capacity)) if capacity.resource == ResourceKind::RequestState)
         };
         let own = group_.operations().iter().map(Operation::request).collect::<BTreeSet<_>>();
@@ -3847,7 +3852,7 @@ impl<F: ProgramFamily> Service<F> {
             };
         }
         match current {
-            Ok(()) => Ok(Provisioned::Fits(group_)),
+            Ok(requirements) => Ok(Provisioned::Fits(group_, requirements)),
             Err(DomainError::Capacity(_)) if pending || self.others_stand(&group_) => {
                 let _ = self.domain.close_unchained_group();
                 Ok(Provisioned::Short(group_, Wait { at: self.epoch, on: WaitsOn::Memory }))
@@ -3872,15 +3877,19 @@ impl<F: ProgramFamily> Service<F> {
         bindings: &mut StateBindings,
         round: &Round,
         group_: &OperationGroup,
-    ) -> Result<(), DomainError> {
+    ) -> Result<DomainRequirements, DomainError> {
         let held = self.held_entries(Some(&round.members));
         let ceiling = self
             .prefix_cache
             .holds_unspared(&held)
             .then(|| self.prefix_cache.workload_state_bytes());
         self.domain.provision(bindings, group_.operations(), ceiling)?;
-        let checked = requirements(&self.domain, group_)
-            .and_then(|requirement| self.domain.can_reserve(&requirement).map_err(DomainError::from));
+        let checked = requirements(&self.domain, group_).and_then(|requirement| {
+            self.domain
+                .can_reserve(&requirement)
+                .map(|()| requirement)
+                .map_err(DomainError::from)
+        });
         if checked.is_err() {
             let _ = self.domain.close_unchained_group();
         }
@@ -6766,7 +6775,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         };
         let provisioned = service.provision(&mut bindings, &mut round, group_).unwrap();
         assert!(
-            matches!(provisioned, Provisioned::Fits(_)),
+            matches!(provisioned, Provisioned::Fits(..)),
             "lone request must reclaim expert bank and fit rather than parking on memory"
         );
         service.finish_round(round).unwrap();
@@ -6907,7 +6916,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
                 service.check_no_unwakeable_wait();
                 panic!("must not park a lone request on unshrinkable OOM");
             }
-            Provisioned::Fits(_) | Provisioned::Split(..) | Provisioned::DegradeDrafter(..) => {
+            Provisioned::Fits(..) | Provisioned::Split(..) | Provisioned::DegradeDrafter(..) => {
                 panic!("expected refusal on unshrinkable OOM");
             }
         }

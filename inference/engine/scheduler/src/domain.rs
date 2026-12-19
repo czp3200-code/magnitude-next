@@ -117,7 +117,22 @@ pub fn submit_group<F: ProgramFamily>(
     group: &OperationGroup,
     wake: CompletionWake,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
-    let mut flight = submit(domain, bindings, group)?;
+    let mut flight = submit(domain, bindings, group, None)?;
+    flight.completion().notify(wake);
+    Ok(flight)
+}
+
+/// Submit a group the owner just provisioned and checked, carrying its
+/// post-provision requirements so reservation does not provision or
+/// derive them a second time (`ExecutorDomain::reserve_provisioned`).
+pub fn submit_group_provisioned<F: ProgramFamily>(
+    domain: &mut ExecutorDomain<F>,
+    bindings: StateBindings,
+    group: &OperationGroup,
+    requirements: DomainRequirements,
+    wake: CompletionWake,
+) -> Result<DomainFlight<F>, SubmitFailure> {
+    let mut flight = submit(domain, bindings, group, Some(requirements))?;
     flight.completion().notify(wake);
     Ok(flight)
 }
@@ -126,12 +141,17 @@ fn submit<F: ProgramFamily>(
     domain: &mut ExecutorDomain<F>,
     mut bindings: StateBindings,
     group: &OperationGroup,
+    provisioned: Option<DomainRequirements>,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
     let operations = group.operations.as_slice();
     let reserve_started = (group.lane == DomainLane::Head
         && std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some())
     .then(std::time::Instant::now);
-    let resources = match domain.reserve(&mut bindings, operations) {
+    let reserved = match provisioned {
+        Some(requirements) => domain.reserve_provisioned(operations, requirements),
+        None => domain.reserve(&mut bindings, operations),
+    };
+    let resources = match reserved {
         Ok(reservation) => reservation.into_resources(),
         Err(error) => return Err(SubmitFailure::Refused(error, bindings)),
     };
