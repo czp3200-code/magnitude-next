@@ -2,7 +2,7 @@ import { Effect, Option, Stream } from "effect"
 import { describe, expect, it } from "vitest"
 import { JsonLineChannelFailed } from "@magnitudedev/utils/json-line-channel"
 import type { OwnerReply } from "@magnitudedev/acn-protocol"
-import { AcnOwner, requestOwner, watchApplicationOwner } from "./application-owner"
+import { AcnOwner, rejectHttpOwnerQuit, requestOwner, watchApplicationOwner } from "./application-owner"
 
 const owner = (reply: Effect.Effect<OwnerReply, JsonLineChannelFailed>) => AcnOwner.of({
   awaitStart: Effect.void, awaitShutdown: Effect.never, reportHealth: () => Effect.void,
@@ -13,6 +13,19 @@ const attempt = (reply: Effect.Effect<OwnerReply, JsonLineChannelFailed>) =>
   Effect.runPromise(requestOwner({ _tag: "Quit" }).pipe(Effect.provideService(AcnOwner, owner(reply)), Effect.either))
 
 describe("owner requests", () => {
+  it("rejects the retired HTTP Quit even when an application owner is available", async () => {
+    let calls = 0
+    const currentOwner = {
+      ...owner(Effect.never),
+      request: () => Effect.sync(() => { calls++; return { _tag: "Done" as const } }),
+    }
+    const result = await Effect.runPromise(rejectHttpOwnerQuit().pipe(
+      Effect.provideService(AcnOwner, currentOwner), Effect.either,
+    ))
+    expect(result._tag === "Left" && result.left._tag === "OwnerRequestUnsupported" && result.left.request).toBe("Quit")
+    expect(calls).toBe(0)
+  })
+
   it("succeeds when the owner acts", async () => {
     const result = await attempt(Effect.succeed({ _tag: "Done" }))
     expect(result._tag === "Right" && result.right).toEqual({})

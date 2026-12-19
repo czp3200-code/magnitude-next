@@ -24,3 +24,9 @@ export const requestOwner = (request: OwnerRequest) => Effect.flatMap(AcnOwner, 
     }
   }),
 )
+
+/** Keep the wire response typed for old HTTP clients without forwarding a privileged Quit.
+ * Native owners use the separately protected application control endpoint.
+ */
+export const rejectHttpOwnerQuit = (): Effect.Effect<never, OwnerRequestUnsupported> =>
+  Effect.fail(new OwnerRequestUnsupported({ request: "Quit" }))

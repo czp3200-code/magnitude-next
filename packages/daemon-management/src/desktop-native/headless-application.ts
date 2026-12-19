@@ -124,8 +124,7 @@ export const runHeadlessApplication = (options: {
         case "SetAutoDownload": return ownerResult(updates.setAutoDownload(request.enabled))
         case "SetUpdatePin": return ownerResult(updates.setPinnedVersion(request.version))
         case "RefreshUpdateState": return ownerResult(updates.refresh)
-        // The desktop in another account sends Quit to take the port (`takeOverServicePort`). The server waits as it does
-        // for a Yield, instead of exiting into a service manager's restart that would take the port back before the desktop binds it.
+        // The public HTTP boundary never forwards Quit. Native control uses the private owner endpoint below.
         case "Quit": return options.container ? ownerUnsupported : Effect.succeed(ownerDone(Deferred.succeed(stop, "DesktopTakeover").pipe(Effect.asVoid)))
         // Restarting re-admits the owner, so settings that apply at service start take effect.
         case "RestartService": return Effect.succeed(ownerDone(Deferred.succeed(stop, "Restart").pipe(Effect.asVoid)))

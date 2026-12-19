@@ -7,7 +7,7 @@ import { makeUnixOwnedChildSpawner, OwnedChildSpawner, OwnedChildSpawnFailed, ty
 import { makeWindowsOwnedChildSpawner } from "./windows-owned-child"
 import { makeOwnedService, type OwnerAgent } from "./owned-service"
 import { previousInstallationUpgrade } from "./previous-installation-live"
-import { checkServicePort, requireServicePort, takeOverServicePort } from "./service-port"
+import { checkServicePort, requireServicePort } from "./service-port"
 import { ensureLoopbackNoProxy } from "./proxy-environment"
 import type { ChildOutputMode } from "./child-output"
 
@@ -110,8 +110,6 @@ export const makeApplicationService = (options: {
   readonly output: ChildOutputMode
   readonly admission: "Immediate" | "Supervised"
   readonly owner: OwnerAgent
-  /** The desktop asks another Magnitude serving its port to quit before each start (see `takeOverServicePort`). */
-  readonly takeOverPort?: boolean
 }) => Effect.gen(function* () {
   const addon = applicationNativeHostPath(options.runtime, process.platform, process.arch)
   const spawner = process.platform === "win32" ? yield* Effect.gen(function* () {
@@ -128,14 +126,12 @@ export const makeApplicationService = (options: {
     yield* checkServicePort(options.profile.port, command.executable)
   }
   const checked = yield* requireServicePort(options.profile.port).pipe(Effect.provideService(OwnedChildSpawner, spawner))
-  const takeOver = options.takeOverPort ? takeOverServicePort(options.profile.port) : Effect.void
   const resolveCommand = (base: OwnedChildCommand) => options.resolveEnvironment
     ? options.resolveEnvironment.pipe(Effect.map(environment =>
         applicationServiceCommand({ ...options, environment, platform: process.platform, architecture: process.arch })))
     : Effect.succeed(base)
   const admitted = OwnedChildSpawner.of({ spawn: base => (options.admission === "Supervised" ? upgrade : Effect.void).pipe(
     Effect.mapError(error => new OwnedChildSpawnFailed({ executable: base.executable, message: error.message })),
-    Effect.zipRight(takeOver),
     Effect.zipRight(resolveCommand(base)),
     Effect.flatMap(checked.spawn),
   ) })

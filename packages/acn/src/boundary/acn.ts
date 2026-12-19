@@ -17,7 +17,7 @@ import { CustomModelCommands } from "../custom-model-commands";
 import { LocalInferenceHardware } from "../local-inference-hardware";
 import { ServerSettings } from "../server-settings";
 import { AcnHarnessConnections } from "../harness-connections";
-import { AcnOwner, requestOwner, watchApplicationOwner } from "../application-owner";
+import { AcnOwner, rejectHttpOwnerQuit, requestOwner, watchApplicationOwner } from "../application-owner";
 import { HuggingFaceAccount } from "../hugging-face-account";
 
 /** Exhaustive server implementation of the composed ACN boundary. */
@@ -153,7 +153,7 @@ export const AcnBoundaryLive = AcnRpcGroup.toLayer(Effect.gen(function* () {
       RefreshApplicationUpdateState: () => ownerRequest("RefreshApplicationUpdateState", { _tag: "RefreshUpdateState" }),
       SetLaunchAtLogin: ({ enabled }) => ownerRequest("SetLaunchAtLogin", { _tag: "SetLoginStartup", enabled }),
       RestartApplication: () => ownerRequest("RestartApplication", { _tag: "RestartService" }),
-      QuitApplication: () => ownerRequest("QuitApplication", { _tag: "Quit" }),
+      QuitApplication: rejectHttpOwnerQuit,
       GetLocalInferenceEnvironment: () =>
         observeRpcDefects("GetLocalInferenceEnvironment", localInferenceHardware.state),
 

@@ -1,7 +1,5 @@
 import { connect, createServer } from "node:net"
-import { FetchHttpClient } from "@effect/platform"
-import { Duration, Effect, Layer, Option } from "effect"
-import { MagnitudeClient } from "@magnitudedev/sdk"
+import { Effect, Option } from "effect"
 import { OwnedChildSpawner, OwnedChildSpawnFailed } from "./owned-child"
 
 const errorCode = (error: unknown) =>
@@ -61,21 +59,6 @@ const servicePortAccepts = (port: number) => Effect.async<boolean>(resume => {
  */
 export const servicePortLingering = (port: number) => servicePortBound(port).pipe(
   Effect.flatMap(bound => bound ? servicePortAccepts(port).pipe(Effect.map(accepts => !accepts)) : Effect.succeed(false)))
-
-/**
- * The desktop always serves. A Magnitude it cannot reach through its own lock (another account's, or a
- * service with another data folder) is asked to quit with the `QuitApplication` request, which every
- * `serve` since 0.2.10 honours, and the port is awaited. Anything else leaves the port check to report.
- */
-export const takeOverServicePort = (port: number) => Effect.gen(function* () {
-  if (!(yield* portServedByOtherMagnitude(port))) return
-  yield* Effect.logInfo(`Asking the Magnitude serving port ${port} to stop so the desktop app can serve`)
-  yield* Effect.scoped(Effect.flatMap(MagnitudeClient, client => client.application.quitApplication({}))).pipe(
-    Effect.provide(MagnitudeClient.layer({ origin: `http://127.0.0.1:${port}`, autoStart: false }).pipe(Layer.provide(FetchHttpClient.layer))),
-    Effect.timeout("10 seconds"), Effect.catchAll(error => Effect.logWarning(`The other Magnitude did not accept the request to stop: ${String(error)}`)))
-  const deadline = Date.now() + Duration.toMillis("30 seconds")
-  while (Date.now() < deadline && Option.isSome(yield* probePort(port))) yield* Effect.sleep("250 millis")
-})
 
 /** A diagnostic preflight, not ownership: the service's own bind remains authoritative. */
 export const checkServicePort = (port: number, executable: string) => Effect.gen(function* () {
