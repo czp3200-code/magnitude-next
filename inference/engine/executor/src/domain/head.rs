@@ -35,8 +35,8 @@ struct HeadTraceEnv {
 fn head_trace_env() -> &'static HeadTraceEnv {
     static ENV: std::sync::OnceLock<HeadTraceEnv> = std::sync::OnceLock::new();
     ENV.get_or_init(|| HeadTraceEnv {
-        draft: head_trace_env().draft,
-        flights: head_trace_env().flights,
+        draft: std::env::var_os("MAGNITUDE_TRACE_DRAFT").is_some(),
+        flights: std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some(),
         detail: std::env::var_os("MAGNITUDE_TRACE_HEAD_DETAIL").is_some(),
         launches: std::env::var_os("MAGNITUDE_TRACE_HEAD_LAUNCHES").is_some(),
         min_position: std::env::var("MAGNITUDE_TRACE_HEAD_MIN_POSITION")
@@ -1127,5 +1127,15 @@ fn advance_rows(passes: HeadPasses, entry: usize, proposals: usize) -> usize {
     match passes {
         HeadPasses::Chained => entry + proposals.saturating_sub(1),
         HeadPasses::Block | HeadPasses::Front => entry,
+    }
+}
+
+#[cfg(test)]
+mod head_trace_env_tests {
+    use super::head_trace_env;
+
+    #[test]
+    fn head_trace_env_initializes_once_without_recursing() {
+        assert!(std::ptr::eq(head_trace_env(), head_trace_env()));
     }
 }
