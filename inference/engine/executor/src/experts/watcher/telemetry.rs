@@ -2756,9 +2756,10 @@ impl Telemetry {
             layers.iter().map(|layer| layer.stack).collect(),
             extents.widest,
         );
+        let whole: Arc<[AtomicBool]> = Arc::from(layers.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>());
         Self {
             keys: super::routes::KeyRecords::of(layers, extents.words, extents.selected),
-            routes: extents.recording.then(|| super::routes::RouteRecorder::of(layers, extents.words, extents.selected)),
+            routes: extents.recording.then(|| super::routes::RouteRecorder::of(layers, extents.words, extents.selected, Arc::clone(&whole))),
             stands,
             ranking,
             routing: Routing {
@@ -2831,7 +2832,7 @@ impl Telemetry {
             shadows_needed,
             shadow_state,
             shadow_events: Arc::new(crate::experts::events::Events::default()),
-            whole: Arc::from(layers.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>()),
+            whole,
             feedable: AtomicU64::new(0),
             resize_generation: AtomicU64::new(0),
             storage_baseline,
