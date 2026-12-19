@@ -54,7 +54,8 @@ const smokeServe = async (
     mkdir(modelStore, { recursive: true, mode: 0o700 }),
     mkdir(cacheRoot, { recursive: true, mode: 0o700 }),
   ])
-  const token = crypto.randomUUID()
+  const managementToken = crypto.randomUUID()
+  const inferenceToken = crypto.randomUUID()
   const instance = `inference-smoke-${crypto.randomUUID()}`
   const child = Bun.spawn([
     binary,
@@ -74,7 +75,11 @@ const smokeServe = async (
     cwd: scratch,
     // Managed inference lifetime guards require it to lead its own process group.
     detached: process.platform !== "win32",
-    env: { ...environment, MAGNITUDE_ICN_AUTH_TOKEN: token },
+    env: {
+      ...environment,
+      MAGNITUDE_ICN_MANAGEMENT_AUTH_TOKEN: managementToken,
+      MAGNITUDE_ICN_INFERENCE_AUTH_TOKEN: inferenceToken,
+    },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",
@@ -108,7 +113,7 @@ const smokeServe = async (
     }
     const ready = await within(readiness(), 30_000)
     if (ready === undefined) throw new Error("inference startup smoke timed out")
-    const authorization = { authorization: `Bearer ${token}` }
+    const authorization = { authorization: `Bearer ${managementToken}` }
     const health = await fetch(`${ready.origin}/health`, { headers: authorization, signal: AbortSignal.timeout(10_000) })
     if (!health.ok) throw new Error(`inference health returned HTTP ${health.status}`)
     if (Schema.decodeUnknownSync(HealthBody)(await health.json()).instanceId !== instance) {
