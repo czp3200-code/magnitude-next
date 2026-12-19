@@ -88,10 +88,10 @@ fn record_host_timing(timing: &TargetHostTiming) {
         agg.gap_max_us.fetch_max(gap, Ordering::Relaxed);
     }
     let steps = agg.steps.fetch_add(1, Ordering::Relaxed) + 1;
-    if steps % 64 == 0 {
+    // First step too: a worker that dies or unloads before 64 flights
+    // still leaves one line proving the path is live.
+    if steps == 1 || steps % 64 == 0 {
         let gap_steps = agg.gap_steps.load(Ordering::Relaxed).max(1);
-        // tracing, not eprintln: the worker's stderr is not the service
-        // log, and this line never landed where log collection reads.
         tracing::info!(
             "target host timing steps={} launch_avg_us={} launch_max_us={} encode_avg_us={} encode_max_us={} selection_to_commit_avg_us={} selection_to_commit_max_us={} finish_avg_us={}",
             steps,

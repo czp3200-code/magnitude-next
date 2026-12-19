@@ -3623,11 +3623,7 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
     ) -> Result<DomainReservation, DomainError> {
         let requirements = self.requirements(operations)?;
         if requirements.claim {
-            let slots = self.claim_slots(operations).expect("invariant violated: a claimable group lost its queued step");
-            return Ok(DomainReservation {
-                requirements,
-                resources: ReservedResources::Target(TargetGraphReservation::Claim(slots)),
-            });
+            return self.reserve_claim(operations, requirements);
         }
         // The owner applied any state ceiling when it provisioned the group.
         self.provision(bindings, operations, None)?;
@@ -3636,6 +3632,47 @@ impl<F: ProgramFamily> ExecutorDomain<F> {
         let requirements = self.requirements(operations)?;
         self.can_reserve(&requirements)
             .map_err(DomainError::Capacity)?;
+        self.reserve_checked(operations, requirements)
+    }
+
+    fn reserve_claim(
+        &mut self,
+        operations: &[Operation],
+        requirements: DomainRequirements,
+    ) -> Result<DomainReservation, DomainError> {
+        let slots = self.claim_slots(operations).expect("invariant violated: a claimable group lost its queued step");
+        Ok(DomainReservation {
+            requirements,
+            resources: ReservedResources::Target(TargetGraphReservation::Claim(slots)),
+        })
+    }
+
+    /// Reserve a group the owner just provisioned and checked
+    /// (`can_reserve` on `requirements`, derived after that provisioning):
+    /// provisioning and deriving requirements again here would repeat the
+    /// same traversal for the same answer, as nothing runs between the
+    /// owner's check and this reservation on the owner thread.
+    pub fn reserve_provisioned(
+        &mut self,
+        operations: &[Operation],
+        requirements: DomainRequirements,
+    ) -> Result<DomainReservation, DomainError> {
+        if requirements.claim {
+            return self.reserve_claim(operations, requirements);
+        }
+        // Cheap recheck: availability the owner verified moments ago on
+        // this thread, kept so a stale token fails as a capacity refusal
+        // rather than an invariant panic in the take below.
+        self.can_reserve(&requirements)
+            .map_err(DomainError::Capacity)?;
+        self.reserve_checked(operations, requirements)
+    }
+
+    fn reserve_checked(
+        &mut self,
+        operations: &[Operation],
+        requirements: DomainRequirements,
+    ) -> Result<DomainReservation, DomainError> {
         let reads_target = requirements.lane == ReservationLane::Head && self.head_reads_target();
         // Each lease and state was found available above: one missing now
         // is a broken invariant, which would drop what was taken before it.
