@@ -1369,6 +1369,10 @@ struct PreSubmitTrace {
     select: Duration,
     plan_prompt: Duration,
     provision: Duration,
+    submit_group: Duration,
+    /// Head submit return to head finish return (device flight plus the
+    /// completion wake), on the head-to-target leg's trace.
+    head_flight: Duration,
     drive_exits: usize,
 }
 
@@ -1385,6 +1389,8 @@ impl PreSubmitTrace {
             select: Duration::ZERO,
             plan_prompt: Duration::ZERO,
             provision: Duration::ZERO,
+            submit_group: Duration::ZERO,
+            head_flight: Duration::ZERO,
             drive_exits: 0,
         }
     }
@@ -1413,6 +1419,7 @@ struct Service<F: ProgramFamily> {
     reread: Reread,
     wakes: Arc<dyn Wakes>,
     pre_submit: Option<PreSubmitTrace>,
+    head_submitted_at: Option<Instant>,
     /// Boxed as it is made (`ExecutorDomain::with_family`). Declared last so
     /// `requests` and `prefix_cache` (which may hold `OwnedTensor`-backed
     /// `FeatureRef`s and `StateCheckpoint`s) drop while the domain's ledger
@@ -1518,6 +1525,13 @@ impl ReadingState {
 /// still trigger an immediate read).
 const STEADY_MEMORY_READ_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Minimum interval between full between-flight steps (cache/state valuation
+/// and bank target following) during steady decode. Both only rank a later
+/// reclaim and follow a derived target, so a bounded staleness changes no
+/// correctness; running them every round puts them on the
+/// selection-to-commit path. Completed resizes and pressure still force one.
+const FULL_STEP_INTERVAL: Duration = Duration::from_millis(20);
+
 /// What a loaded model's owner holds of its memory between flights
 /// ([`between_flights`]): the expert bank's running resizes, the load's
 /// newly stored measures, and whether new work waits on a real shortage.
@@ -1541,6 +1555,8 @@ pub struct BetweenFlights {
     /// Wall-clock time of the last completed memory reading, used to bound
     /// external-pressure polling during steady-state decode.
     last_read_at: Option<Instant>,
+    /// When the last full step ran (`FULL_STEP_INTERVAL`).
+    last_full_at: Option<Instant>,
 }
 
 impl BetweenFlights {
@@ -1566,6 +1582,7 @@ impl BetweenFlights {
             reading: ReadingState::Owed,
             last_read_holdings: None,
             last_read_at: None,
+            last_full_at: None,
         }
     }
     /// Whether a flight boundary should perform a synchronous OS/driver memory
@@ -1670,6 +1687,7 @@ impl<F: ProgramFamily> Owner<F> {
                 reread: Reread::Unread,
                 wakes,
                 pre_submit: None,
+                head_submitted_at: None,
             },
             pipeline: Pipeline::Idle(bindings),
         })
@@ -2480,16 +2498,28 @@ trait MemoryStep: MemoryHost + Sized {
             }
             completed |= self.advance_expert_bank()?;
             completed |= self.advance_slot_release();
-            // Valuation only ranks cache for a later reclaim; on the
-            // target-to-head leg it would sit between selection and the
-            // drafter launch, so it runs once per round (head-to-target).
-            if full {
-                let prefix = self.prefix_value();
-                self.domain().value_cache(prefix).map_err(classify_domain_error)?;
-                self.domain().value_state().map_err(classify_domain_error)?;
-            }
         }
         let pressured = self.domain().take_pressure();
+        // Valuation only ranks cache for a later reclaim; on the
+        // target-to-head leg it would sit between selection and the
+        // drafter launch, so it runs on the head-to-target leg, and there
+        // only at `FULL_STEP_INTERVAL` cadence (forced by a completed
+        // resize or pressure). The stamp is taken only where bindings let
+        // the full step actually run.
+        let full_due = full
+            && bindings.is_some()
+            && (completed
+                || pressured
+                || self
+                    .memory()
+                    .last_full_at
+                    .is_none_or(|at| at.elapsed() >= FULL_STEP_INTERVAL));
+        if full_due {
+            self.memory().last_full_at = Some(Instant::now());
+            let prefix = self.prefix_value();
+            self.domain().value_cache(prefix).map_err(classify_domain_error)?;
+            self.domain().value_state().map_err(classify_domain_error)?;
+        }
         let readings_generation = self.domain().readings_generation();
         let (owed, after_idle) = self.memory().reading.begin_step(pressured, readings_generation);
         let read = match boundary || completed || owed || pressured {
@@ -2521,9 +2551,9 @@ trait MemoryStep: MemoryHost + Sized {
         };
         if let Some(bindings) = bindings {
             self.follow_yields(bindings)?;
-            // Bank target following likewise waits for the round's full
-            // step; a resize deferred one leg is followed then.
-            if full {
+            // Bank target following likewise waits for a due full step; a
+            // resize deferred meanwhile is followed then.
+            if full_due {
                 let sizing = [BankTier::Bank, BankTier::Host].map(|tier| self.domain().sizing_terms(tier));
                 // `follow_cache_targets` runs only here (in `between_flights`) for
                 // external `HostRam` pressure and bank growth targets — never to
@@ -3636,29 +3666,42 @@ impl<F: ProgramFamily> Service<F> {
                 }
                 Err(error) => return Err((Some(round.members), error)),
             };
-            if group_.lane() == crate::domain::DomainLane::Head {
-                if let Some(trace) = self.pre_submit.take() {
-                    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-                    eprintln!(
-                        "flight head pre_submit total_ms={:.3} reconcile_target_ms={:.3} step_boundary_ms={:.3} publish_members_ms={:.3} finish_round_ms={:.3} step_idle_ms={:.3} publish_ready_ms={:.3} select_ms={:.3} plan_prompt_ms={:.3} provision_ms={:.3} drive_exits={}",
-                        ms(trace.finish_done.elapsed()),
-                        ms(trace.reconcile_target),
-                        ms(trace.step_boundary),
-                        ms(trace.publish_members),
-                        ms(trace.finish_round),
-                        ms(trace.step_idle),
-                        ms(trace.publish_ready),
-                        ms(trace.select),
-                        ms(trace.plan_prompt),
-                        ms(trace.provision),
-                        trace.drive_exits,
-                    );
-                }
-            } else {
-                self.pre_submit = None;
+            let lane = group_.lane();
+            let t_submit = self.pre_submit.is_some().then(Instant::now);
+            let submitted =
+                submit_group_provisioned(&mut self.domain, bindings, &group_, requirements, self.wakes.completion());
+            if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_submit) {
+                trace.submit_group += t.elapsed();
             }
-            match submit_group_provisioned(&mut self.domain, bindings, &group_, requirements, self.wakes.completion()) {
+            match submitted {
                 Ok(flight) => {
+                    if lane == crate::domain::DomainLane::Head && trace_flights_enabled() {
+                        self.head_submitted_at = Some(Instant::now());
+                    }
+                    if let Some(trace) = self.pre_submit.take() {
+                        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+                        let leg = if lane == crate::domain::DomainLane::Head {
+                            "head"
+                        } else {
+                            "target"
+                        };
+                        eprintln!(
+                            "flight {leg} pre_submit total_ms={:.3} reconcile_ms={:.3} step_boundary_ms={:.3} publish_members_ms={:.3} finish_round_ms={:.3} step_idle_ms={:.3} publish_ready_ms={:.3} select_ms={:.3} plan_prompt_ms={:.3} provision_ms={:.3} submit_group_ms={:.3} head_flight_ms={:.3} drive_exits={}",
+                            ms(trace.finish_done.elapsed()),
+                            ms(trace.reconcile_target),
+                            ms(trace.step_boundary),
+                            ms(trace.publish_members),
+                            ms(trace.finish_round),
+                            ms(trace.step_idle),
+                            ms(trace.publish_ready),
+                            ms(trace.select),
+                            ms(trace.plan_prompt),
+                            ms(trace.provision),
+                            ms(trace.submit_group),
+                            ms(trace.head_flight),
+                            trace.drive_exits,
+                        );
+                    }
                     let mut prefix_uses = Vec::new();
                     let mut seen: Vec<RequestId> = Vec::new();
                     for operation in group_.operations() {
@@ -4092,8 +4135,16 @@ impl<F: ProgramFamily> Service<F> {
             Ok(finished) => finished,
             Err(error) => return Err((Some(round.members), classify_domain_error(error))),
         };
-        if trace_flights_enabled() && matches!(outcomes, FlightOutcomes::Target(_)) {
-            self.pre_submit = Some(PreSubmitTrace::new(Instant::now()));
+        if trace_flights_enabled()
+            && matches!(outcomes, FlightOutcomes::Target(_) | FlightOutcomes::Head(_))
+        {
+            let mut trace = PreSubmitTrace::new(Instant::now());
+            if matches!(outcomes, FlightOutcomes::Head(_)) {
+                if let Some(submitted) = self.head_submitted_at.take() {
+                    trace.head_flight = submitted.elapsed();
+                }
+            }
+            self.pre_submit = Some(trace);
         } else if !matches!(outcomes, FlightOutcomes::Priming(_)) {
             self.pre_submit = None;
         }
