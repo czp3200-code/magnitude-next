@@ -32,13 +32,15 @@ export default defineConfig({
     ],
   },
   // `bun run dev` serves the browser app against the development service started by the desktop dev app or `magnitude serve`.
+  // Chat/RPC/auth go to the ACN daemon (default 11101); the Monitor panel's /api/v1/*
+  // goes to the inference service directly (default 18080, MAGNITUDE_DEV_INFERENCE).
+  // MAGNITUDE_DEV_ACN overrides the ACN target; MAGNITUDE_DEV_SERVICE is kept as
+  // the inference-target fallback for existing dev commands.
   server: {
     proxy: {
-      ...Object.fromEntries(["/rpc", "/health", "/inference", "/auth"].map(path => [path, { target: process.env.MAGNITUDE_DEV_SERVICE ?? "http://127.0.0.1:11101", changeOrigin: false }])),
-      // Monitor panel fetches /api/v1/* same-origin; proxy to the service and
-      // inject the management token (dev only, set MAGNITUDE_DEV_MANAGEMENT_TOKEN).
+      ...Object.fromEntries(["/rpc", "/health", "/inference", "/auth"].map(path => [path, { target: process.env.MAGNITUDE_DEV_ACN ?? "http://127.0.0.1:11101", changeOrigin: false }])),
       "/api": {
-        target: process.env.MAGNITUDE_DEV_SERVICE ?? "http://127.0.0.1:11101",
+        target: process.env.MAGNITUDE_DEV_INFERENCE ?? process.env.MAGNITUDE_DEV_SERVICE ?? "http://127.0.0.1:18080",
         changeOrigin: false,
         headers: process.env.MAGNITUDE_DEV_MANAGEMENT_TOKEN
           ? { authorization: `Bearer ${process.env.MAGNITUDE_DEV_MANAGEMENT_TOKEN}` }
