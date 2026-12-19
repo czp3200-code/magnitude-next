@@ -11,6 +11,26 @@ use magnitude_executor::{
 };
 pub use magnitude_executor::{ExecutorDomain, ResumeState};
 
+/// Optional head-flight spin-poll budget from
+/// `MAGNITUDE_HEAD_SPIN_POLL_MS`. Unset, zero, or invalid means off: the
+/// completion wake is registered at submission and the owner parks, which is
+/// the default. A positive value is an experiment knob (the measured
+/// 2026-12-19 run showed no gain at 2 ms), parsed once because submission
+/// consults it per flight.
+pub(crate) fn head_spin_budget() -> Option<std::time::Duration> {
+    static BUDGET: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        parse_head_spin_budget(std::env::var("MAGNITUDE_HEAD_SPIN_POLL_MS").ok().as_deref())
+    })
+}
+
+fn parse_head_spin_budget(value: Option<&str>) -> Option<std::time::Duration> {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map(std::time::Duration::from_millis)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DomainLane {
     Target,
@@ -115,10 +135,9 @@ pub enum FlightOutcomes {
 
 /// Reserve and submit one group. Submission moves the bindings into the
 /// flight and registers `wake` with its completion; a refusal returns them.
-/// A head flight is the exception: the owner spin-polls its short flight
-/// directly and registers a wake only if it outlives that budget, so the
-/// common path pays neither the completion-waiter thread nor the mailbox
-/// wake between the head finishing and the verify launch.
+/// With `MAGNITUDE_HEAD_SPIN_POLL_MS` set, a head flight is the exception:
+/// the owner spin-polls it directly and registers a wake only if it outlives
+/// that budget. By default every flight registers its wake here.
 pub fn submit_group<F: ProgramFamily>(
     domain: &mut ExecutorDomain<F>,
     bindings: StateBindings,
@@ -126,7 +145,7 @@ pub fn submit_group<F: ProgramFamily>(
     wake: CompletionWake,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
     let mut flight = submit(domain, bindings, group, None)?;
-    if !flight.is_head() {
+    if !(flight.is_head() && head_spin_budget().is_some()) {
         flight.completion().notify(wake);
     }
     Ok(flight)
@@ -143,7 +162,7 @@ pub fn submit_group_provisioned<F: ProgramFamily>(
     wake: CompletionWake,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
     let mut flight = submit(domain, bindings, group, Some(requirements))?;
-    if !flight.is_head() {
+    if !(flight.is_head() && head_spin_budget().is_some()) {
         flight.completion().notify(wake);
     }
     Ok(flight)
@@ -260,6 +279,17 @@ pub fn requirements<F: ProgramFamily>(
 mod tests {
     use super::*;
     use magnitude_executor::{Demand, RequestId, TokenId, WorkKind};
+
+    #[test]
+    fn head_spin_budget_is_off_unless_positive_millis() {
+        assert_eq!(parse_head_spin_budget(None), None);
+        assert_eq!(parse_head_spin_budget(Some("0")), None);
+        assert_eq!(parse_head_spin_budget(Some("junk")), None);
+        assert_eq!(
+            parse_head_spin_budget(Some("2")),
+            Some(std::time::Duration::from_millis(2))
+        );
+    }
 
     #[test]
     fn capacity_split_preserves_request_order_and_lane() {
