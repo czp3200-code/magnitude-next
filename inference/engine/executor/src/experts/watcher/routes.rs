@@ -220,18 +220,48 @@ fn dump_sample(step: &RoutedStep, selected: usize) {
         return;
     }
     let only_layer: Option<usize> = std::env::var("MAGNITUDE_ROUTE_SAMPLE_LAYER").ok().and_then(|v| v.parse().ok());
+    let out = render_sample(step, selected, only_layer);
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(out.as_bytes());
+    }
+}
+
+/// One JSON line per row of `step`. A layer with no choices for the row
+/// (a draft model's layer, recorded empty) is omitted, never indexed:
+/// indexing it panicked the worker on its first recorded step.
+fn render_sample(step: &RoutedStep, selected: usize, only_layer: Option<usize>) -> String {
     let mut out = String::new();
     for (row, (&(request, position), token)) in step.rows.iter().zip(&step.tokens).enumerate() {
         let layers: Vec<String> = step.choices.iter().enumerate()
             .filter(|(layer, _)| only_layer.is_none_or(|only| only == *layer))
-            .map(|(layer, choices)| {
-                let experts: Vec<String> = choices[row * selected..(row + 1) * selected].iter().map(u32::to_string).collect();
-                format!("{{\"layer\":{layer},\"experts\":[{}]}}", experts.join(","))
+            .filter_map(|(layer, choices)| {
+                let experts = choices.get(row * selected..(row + 1) * selected)?;
+                let experts: Vec<String> = experts.iter().map(u32::to_string).collect();
+                Some(format!("{{\"layer\":{layer},\"experts\":[{}]}}", experts.join(",")))
             }).collect();
         let token = token.map_or_else(|| "null".to_string(), |t| t.to_string());
         out.push_str(&format!("{{\"step\":{},\"request\":{request},\"position\":{position},\"row\":{row},\"input_token\":{token},\"selected\":{selected},\"layers\":[{}]}}\n", step.sequence, layers.join(",")));
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(out.as_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_omits_layers_without_choices() {
+        let step = RoutedStep {
+            sequence: 7,
+            rows: vec![(1, 3)],
+            tokens: vec![Some(42)],
+            front: 0,
+            choices: vec![vec![5, 9], Vec::new()],
+            keys: Vec::new(),
+        };
+        let out = render_sample(&step, 2, None);
+        assert!(out.contains("\"input_token\":42"), "{out}");
+        assert!(out.contains("\"layer\":0,\"experts\":[5,9]"), "{out}");
+        assert!(!out.contains("\"layer\":1"), "{out}");
     }
 }
