@@ -715,12 +715,15 @@ projection dense for cuda:
         threads_per_threadgroup (GEMV_WARPS * 32, 1, 1)
         shared_bytes (SHARED_ROW_FITS * PARTED_SUB_K * SHARED_ROW_PAIR_BYTES / 2)
     launch gemv16 when ORDERED_ANY == 0 and M > 8 and M <= GEMV_ROWS and PLANES == 0:
-        # The verify band (9..16 rows) takes the same tuned residency as
-        # `gemv`: unstated (0) or sharing an SM among up to 1 or 2 blocks.
-        # It used to hardcode an unstated grid at residency 1, which pinned
-        # KSPLIT > 1 forms to one block per SM through the top named
-        # barrier id and never let the tuner measure the alternative.
-        params (RESIDENCY16 in [0, 1, 2] default greatest where RESIDENCY16 == 1 or (RESIDENCY16 == 2 and each(W, form(W, GEMV_RECORDS) == 0)))
+        # The verify band (9..16 rows) tunes residency over unstated (0)
+        # or sharing an SM among up to 1 or 2 blocks; it used to hardcode
+        # an unstated grid at residency 1, which pinned KSPLIT > 1 forms
+        # to one block per SM through the top named barrier id and never
+        # let the tuner measure the alternative. The default stays 1,
+        # unlike `gemv`: at two row bands the accumulators double, so
+        # stating 2 blocks per SM squeezes registers exactly where this
+        # band is heaviest. The tuner may still measure 0 and 2.
+        params (RESIDENCY16 in [0, 1, 2] default 1)
         reads (INT8, STAGING)
         alike (gemv)
         threadgroups (P * PART_SUB * tiles(W, ceil_div(ceil_div(N, 16), 8 / KSPLIT)), 1, G)
