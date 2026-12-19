@@ -3402,21 +3402,8 @@ impl Telemetry {
                     }
                 }
                 let blocks = decoded.sampled.take().map(|lines| self.sampled_blocks(sequence, lines, &records)).transpose()?;
-                let sourced = self.sourced(&records);
-                // Each layer's experts its exact rows chose, ascending, each
-                // where a read ahead saves it ([`saves`]) and where the tier
-                // served it: what resolves the step's interests.
-                let mut chose = vec![Vec::<Chosen>::new(); records.len()];
-                for &(layer, expert, used) in &sourced {
-                    chose[layer].push(Chosen { expert, saves: saves(used), tier: used == Use::Tier });
-                }
-                for chose in &mut chose {
-                    chose.sort_unstable_by_key(|chosen| chosen.expert);
-                    // A record's choices name an expert once per row: the
-                    // first standing choice's source serves every one.
-                    chose.dedup_by_key(|chosen| chosen.expert);
-                }
-                Some(((decoded, keys), self.routed(sequence, &records), Self::tiered(&records), chose, Self::absent(&records), blocks, guesses, row_experts, physical_rows))
+                let (routed, tiered, chose, absent) = self.routing_summaries(sequence, &records);
+                Some(((decoded, keys), routed, tiered, chose, absent, blocks, guesses, row_experts, physical_rows))
             }
         };
         let mut recorded = self.lock();
@@ -3817,71 +3804,65 @@ impl Telemetry {
             .collect()
     }
 
-    /// What completed decode step `sequence` routed to at each streamed
-    /// layer, by its `records`, ascending: a choice of no expert is the
-    /// device's broken invariant.
-    fn routed(&self, sequence: Step, records: &[RoutingRecord]) -> Vec<RoutedRead> {
-        records
-            .iter()
-            .enumerate()
-            .map(|(layer, record)| {
-                let mut routed = record
-                    .choices()
-                    .map(|(expert, _)| {
-                        usize::try_from(expert)
-                            .ok()
-                            .filter(|expert| *expert < self.routing.experts[layer])
-                            .unwrap_or_else(|| panic!("step {sequence}'s routing record at layer {layer} names expert {expert}"))
-                    })
-                    .collect::<Vec<_>>();
-                routed.sort_unstable();
-                routed.dedup();
-                RoutedRead { sequence, layer, experts: routed, choices: record.count() as u64 }
-            })
-            .collect()
-    }
-
-    /// The experts each streamed layer's routing record of `records`
-    /// resolved absent (`routed.seismic`'s `resolve`: the file's), each
-    /// once: misses landed into the tier during the step.
-    fn absent(records: &[RoutingRecord]) -> Vec<u64> {
-        records
-            .iter()
-            .map(|record| {
-                let mut absent = record.choices().filter(|&(_, source)| source == -1).map(|(expert, _)| expert).collect::<Vec<_>>();
-                absent.sort_unstable();
-                absent.dedup();
-                absent.len() as u64
-            })
-            .collect()
-    }
-
-    /// The experts each streamed layer's routing record of `records`
-    /// names served from the host tier (a source the route resolved to a
-    /// tier record, `routed.seismic`'s `resolve`), each once.
-    fn tiered(records: &[RoutingRecord]) -> Vec<Vec<usize>> {
-        records
-            .iter()
-            .map(|record| {
-                let mut served = record.choices().filter(|&(_, source)| source <= -2).map(|(expert, _)| expert as usize).collect::<Vec<_>>();
-                served.sort_unstable();
-                served.dedup();
-                served
-            })
-            .collect()
-    }
-
-    /// Each choice of each streamed layer's routing record of `records`,
-    /// (layer, expert, use), by the source the route resolved
-    /// it to (`routed.seismic`'s `resolve`): a bank record no landing writes
-    /// served it, a record misses land into, or none (absent: the file's).
-    fn sourced(&self, records: &[RoutingRecord]) -> Vec<(usize, usize, Use)> {
+    /// One pass over a completed decode step's routing `records`,
+    /// deriving everything completion needs from each choice once: per
+    /// layer the routed experts ascending (`RoutedRead`), the experts
+    /// served from the host tier, the chosen experts with where a read
+    /// ahead saves them ([`saves`]) and where the tier served them, and
+    /// the count resolved absent (the file's). A choice of no expert is
+    /// the device's broken invariant.
+    fn routing_summaries(
+        &self,
+        sequence: Step,
+        records: &[RoutingRecord],
+    ) -> (Vec<RoutedRead>, Vec<Vec<usize>>, Vec<Vec<Chosen>>, Vec<u64>) {
         let placer = self.routing.placer;
-        records
-            .iter()
-            .enumerate()
-            .flat_map(|(layer, record)| record.choices().map(|(expert, source)| (layer, expert as usize, Use::of(source, placer))).collect::<Vec<_>>())
-            .collect()
+        let mut routed_all = Vec::with_capacity(records.len());
+        let mut tiered_all = Vec::with_capacity(records.len());
+        let mut chose_all = Vec::with_capacity(records.len());
+        let mut absent_all = Vec::with_capacity(records.len());
+        for (layer, record) in records.iter().enumerate() {
+            let mut routed = Vec::new();
+            let mut tiered = Vec::new();
+            let mut absent = Vec::new();
+            let mut chose = Vec::new();
+            for (expert, source) in record.choices() {
+                let expert = usize::try_from(expert)
+                    .ok()
+                    .filter(|expert| *expert < self.routing.experts[layer])
+                    .unwrap_or_else(|| {
+                        panic!("step {sequence}'s routing record at layer {layer} names expert {expert}")
+                    });
+                routed.push(expert);
+                if source == -1 {
+                    absent.push(expert);
+                } else if source <= -2 {
+                    tiered.push(expert);
+                }
+                let used = Use::of(source, placer);
+                chose.push(Chosen { expert, saves: saves(used), tier: used == Use::Tier });
+            }
+            routed.sort_unstable();
+            routed.dedup();
+            tiered.sort_unstable();
+            tiered.dedup();
+            absent.sort_unstable();
+            absent.dedup();
+            // A record's choices name an expert once per row: the first
+            // standing choice's source serves every one.
+            chose.sort_unstable_by_key(|chosen| chosen.expert);
+            chose.dedup_by_key(|chosen| chosen.expert);
+            routed_all.push(RoutedRead {
+                sequence,
+                layer,
+                experts: routed,
+                choices: record.count() as u64,
+            });
+            tiered_all.push(tiered);
+            chose_all.push(chose);
+            absent_all.push(absent.len() as u64);
+        }
+        (routed_all, tiered_all, chose_all, absent_all)
     }
 
     /// The experts each streamed layer's slot map names held, ascending.
