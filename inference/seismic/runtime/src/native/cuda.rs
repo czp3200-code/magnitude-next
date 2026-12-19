@@ -1034,7 +1034,7 @@ fn shaped_whole_sequence(
                 };
             launch_bound.extend([host_id, src_host, dev_id, dst_device, bytes]);
         }
-        launch_bound.extend(super::encoded_words(encoded, run.calls.clone()));
+        super::extend_encoded_words(&mut launch_bound, encoded, run.calls.clone());
         extend_buffer_bindings(list, run.calls.clone(), &mut launch_bound, &mut push_dep);
     }
     for boundary in 0..=list.count() {
@@ -1431,6 +1431,11 @@ fn sample_stamps(
     keys: &ReplayKeys<'_>,
     calls: &Range<usize>,
 ) -> Result<(), CallError> {
+    // Unsampled steady state: reset to rest without the two Vec collects
+    // `keys.stamps` + mapping would allocate per segment per update.
+    if !keys.marks(calls).any(|mark| !list.stamps(mark).is_empty()) {
+        return graph.sample(&[]).map_err(CallError::Execution);
+    }
     let stamped = keys.stamps(list, calls).into_iter().map(|stamp| (cuda_stamps(stamp), stamp.mark));
     graph.sample(&stamped.collect::<Vec<_>>()).map_err(CallError::Execution)
 }
@@ -1588,7 +1593,7 @@ fn shaped(list: &impl DispatchList, keys: &ReplayKeys<'_>, calls: &Range<usize>,
         };
         launch_bound.extend([host_id, src_host, dev_id, dst_device, bytes]);
     }
-    launch_bound.extend(super::encoded_words(encoded, calls.clone()));
+    super::extend_encoded_words(&mut launch_bound, encoded, calls.clone());
     if !list.extend_run_bindings(calls.clone(), &mut launch_bound, &|allocation| {
         typed_buffer::<Cuda, Executor>(allocation).pointer()
     }) {

@@ -27,7 +27,62 @@ use seismic_compiler::graph_cost::{GraphCensus, GraphCost};
 use std::any::Any;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+/// FxHash-style hasher for this module's maps: keys are long `u64` slices
+/// (graph shape keys, launch/word bindings) hashed several times per
+/// segment per submission (choose, checkout, replay, guard drop), where
+/// the default SipHash costs more than the lookups it feeds. Keys are
+/// engine-generated, never attacker-controlled, so a fast non-cryptographic
+/// hash is the right trade.
+#[derive(Default)]
+struct FastHasher {
+    hash: u64,
+}
+
+const FAST_HASH_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FAST_HASH_SEED);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_le_bytes(chunk.try_into().expect("8-byte chunk")));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut word = [0u8; 8];
+            word[..rest.len()].copy_from_slice(rest);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, word: u64) {
+        self.add(word);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, word: usize) {
+        self.add(word as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+type FastSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
 
 /// Strong completion-owned resource handle retained in a [`BindingLease`].
 pub(crate) type OwnedDep = Arc<dyn Any + Send + Sync>;
@@ -143,7 +198,7 @@ pub(crate) struct Replays<G> {
     /// CUDA its layout's, `PlanShape::keyed`): what one load's plans cost,
     /// beside other loads on the device. Pruned when the last plan using a
     /// key drops ([`Self::unregister_plan`]).
-    by_plan: Mutex<HashMap<u64, PlanCounts>>,
+    by_plan: Mutex<FastMap<u64, PlanCounts>>,
 }
 
 #[derive(Default)]
@@ -158,14 +213,14 @@ impl<G> Default for Replays<G> {
             entries: Mutex::new(ReplayEntries {
                 clock: 0,
                 next: 0,
-                graphs: HashMap::new(),
+                graphs: FastMap::default(),
                 total_census: GraphCensus::default(),
                 pending_drop: Vec::new(),
             }),
             recorded: std::sync::atomic::AtomicU64::new(0),
             record_nanos: std::sync::atomic::AtomicU64::new(0),
             updated: std::sync::atomic::AtomicU64::new(0),
-            by_plan: Mutex::new(HashMap::new()),
+            by_plan: Mutex::new(FastMap::default()),
         }
     }
 }
@@ -222,7 +277,7 @@ struct ReplayEntries<G> {
     clock: u64,
     /// The next graph's identity.
     next: u64,
-    graphs: HashMap<Arc<[u64]>, Replay<G>>,
+    graphs: FastMap<Arc<[u64]>, Replay<G>>,
     /// Running census of every graph currently in `graphs`. Exact in `graphs`,
     /// `launches`, and `arguments`; `largest` is an upper bound (recomputed on
     /// the cold eviction path if an eviction ever makes it exceed `budget`).
@@ -500,7 +555,7 @@ impl<G> Replays<G> {
         self.entries.lock().expect("native graph replays lock is never poisoned")
     }
 
-    fn by_plan(&self) -> MutexGuard<'_, HashMap<u64, PlanCounts>> {
+    fn by_plan(&self) -> MutexGuard<'_, FastMap<u64, PlanCounts>> {
         self.by_plan.lock().expect("graph counts lock is never poisoned")
     }
 
@@ -599,8 +654,8 @@ impl<G: RecordedGraph> Replays<G> {
                         // of that binding takes, and where updates run in
                         // queue order every later run of its shape.
                         let mut resolved = Vec::with_capacity(graphs.len());
-                        let mut by_key: HashMap<&[u64], u64> = HashMap::new();
-                        let mut by_key_bound: HashMap<(&[u64], &[u64], &[u64]), u64> = HashMap::new();
+                        let mut by_key: FastMap<&[u64], u64> = FastMap::default();
+                        let mut by_key_bound: FastMap<(&[u64], &[u64], &[u64]), u64> = FastMap::default();
                         for index in 0..graphs.len() {
                             let identity = match partial[index] {
                                 Some(identity) => identity,
@@ -687,8 +742,8 @@ impl<G: RecordedGraph> Replays<G> {
                         Chosen::Incomplete(partial) => {
                             let mut resolved: Vec<Option<u64>> = Vec::with_capacity(graphs.len());
                             let mut capacity_exhausted = false;
-                            let mut by_key: HashMap<&[u64], u64> = HashMap::new();
-                            let mut by_key_bound: HashMap<(&[u64], &[u64], &[u64]), u64> = HashMap::new();
+                            let mut by_key: FastMap<&[u64], u64> = FastMap::default();
+                            let mut by_key_bound: FastMap<(&[u64], &[u64], &[u64]), u64> = FastMap::default();
                             for index in 0..graphs.len() {
                                 let identity = match partial[index] {
                                     Some(identity) => Some(identity),
@@ -794,7 +849,7 @@ impl<G: RecordedGraph> Replays<G> {
         entries: &mut ReplayEntries<G>,
         chosen: impl Iterator<Item = (&'s Shaped, Option<u64>)>,
     ) -> TakenGraphs<'a, G> {
-        let mut checked_out = Vec::new();
+        let mut checked_out = Vec::with_capacity(chosen.size_hint().0);
         for (shaped, identity) in chosen {
             let Some(identity) = identity else {
                 continue;
@@ -841,7 +896,7 @@ impl<G: RecordedGraph> Replays<G> {
     /// of its shape is already taken by another run of this submission) rather
     /// than merely waiting on an untaken in-flight graph.
     fn needs_recording(entries: &ReplayEntries<G>, graphs: &[Shaped], partial: &[Option<u64>]) -> bool {
-        let taken_ids: HashSet<u64> = partial.iter().flatten().copied().collect();
+        let taken_ids: FastSet<u64> = partial.iter().flatten().copied().collect();
         for (index, slot) in partial.iter().enumerate() {
             if slot.is_some() {
                 continue;
@@ -1015,7 +1070,6 @@ impl<G: RecordedGraph> Replays<G> {
         entries.clock += 1;
         let clock = entries.clock;
         let mut taken: Vec<Option<u64>> = vec![None; graphs.len()];
-        let mut taken_ids: HashSet<u64> = HashSet::new();
         let mut unmatched = graphs.len();
         // Tier 1: exact match on `(launch_bound, word_bound)`. Every run of
         // that exact binding shares the graph (requiring `idle()` on backends
@@ -1030,7 +1084,6 @@ impl<G: RecordedGraph> Replays<G> {
                     {
                         instance.used = clock;
                         taken[index] = Some(instance.identity);
-                        taken_ids.insert(instance.identity);
                         unmatched -= 1;
                         break;
                     }
@@ -1048,7 +1101,7 @@ impl<G: RecordedGraph> Replays<G> {
         // when updates cannot overlap flight) share the same chosen graph in
         // O(R) per tier.
         if G::updates_in_flight() {
-            let mut assigned_by_key: HashMap<&[u64], Option<u64>> = HashMap::new();
+            let mut assigned_by_key: FastMap<&[u64], Option<u64>> = FastMap::default();
             for index in 0..graphs.len() {
                 if taken[index].is_some() {
                     continue;
@@ -1072,12 +1125,15 @@ impl<G: RecordedGraph> Replays<G> {
                 }
             }
         } else {
+            // Built only where tiers 2/3 consult it: a tier-1-complete
+            // submission never pays the set allocation or its inserts.
+            let mut taken_ids: FastSet<u64> = taken.iter().flatten().copied().collect();
             // Tier 2: match on `launch_bound` alone among idle, untaken graphs.
             // Checked before `idle()` so non-matching graphs incur zero driver
             // event queries, and run across all unmatched runs before Tier 3 so
             // LRU fallback never steals a graph that another run matches on
             // `launch_bound`.
-            let mut tier2_assigned: HashMap<(&[u64], &[u64], &[u64]), Option<u64>> = HashMap::new();
+            let mut tier2_assigned: FastMap<(&[u64], &[u64], &[u64]), Option<u64>> = FastMap::default();
             for index in 0..graphs.len() {
                 if taken[index].is_some() {
                     continue;
@@ -1092,11 +1148,13 @@ impl<G: RecordedGraph> Replays<G> {
                         if let Some(replay) = entries.graphs.get_mut(key) {
                             let mut free: Option<&mut Instance<G>> = None;
                             for instance in replay.graphs.iter_mut() {
+                                // LRU test before `idle()`: a candidate that
+                                // cannot win costs no driver event query.
                                 if !taken_ids.contains(&instance.identity)
                                     && instance.checked_out == 0
                                     && instance.bound.matches_launch(launch)
-                                    && instance.graph.idle()?
                                     && free.as_ref().is_none_or(|best| instance.used < best.used)
+                                    && instance.graph.idle()?
                                 {
                                     free = Some(instance);
                                 }
@@ -1124,7 +1182,7 @@ impl<G: RecordedGraph> Replays<G> {
             // Tier 3: fallback among remaining idle, untaken graphs, stealing
             // the binding worth least (dead/unbound, then unprotected, then
             // LRU) so a live, protected binding survives a one-use run.
-            let mut tier3_assigned: HashMap<(&[u64], &[u64], &[u64]), Option<u64>> = HashMap::new();
+            let mut tier3_assigned: FastMap<(&[u64], &[u64], &[u64]), Option<u64>> = FastMap::default();
             for index in 0..graphs.len() {
                 if taken[index].is_some() {
                     continue;
@@ -1235,8 +1293,13 @@ impl<G: RecordedGraph> Replays<G> {
         if let Some(kind) = instance.bound.update_kind(&shaped.launch_bound, &shaped.word_bound) {
             // Mark unbound while mutating; on mid-update error, discard the
             // mutated instance completely so no future replay observes
-            // half-updated state.
-            instance.bound = GraphBinding::Unbound;
+            // half-updated state. The old binding is kept aside: a
+            // `WordsOnly` update (the steady-state decode step, where only
+            // timeline-word values moved) reuses its launch words and deps
+            // verbatim — `update_kind` already proved the launch binding
+            // equal and live — instead of re-collecting deps (HashSet +
+            // Weak clones) and re-cloning both word Vecs every step.
+            let old = std::mem::replace(&mut instance.bound, GraphBinding::Unbound);
             if let Err(err) = update(&mut instance.graph, kind) {
                 let after = instance.graph.census();
                 entries.replace_census(before, after);
@@ -1244,15 +1307,52 @@ impl<G: RecordedGraph> Replays<G> {
                 return Err(err);
             }
             // Publish binding metadata only after every update succeeded.
-            let deps = if shaped.deps.is_empty() {
-                collect_deps()
-            } else {
-                shaped.deps.clone()
-            };
-            instance.bound = GraphBinding::Bound {
-                launch: shaped.launch_bound.clone(),
-                word: shaped.word_bound.clone(),
-                deps,
+            instance.bound = match (kind, old) {
+                (ReplayUpdate::WordsOnly, GraphBinding::Bound { launch, mut word, deps }) => {
+                    // Deps name the resources the launch and word bindings
+                    // reference (buffers, timeline words, stamps). They are
+                    // reusable only where the word binding's identities are
+                    // unchanged and merely its values moved: CUDA packs
+                    // `word_bound` as `(identity, address, value)` triples
+                    // plus a trailing stamps identity, so compare every
+                    // word except the value slots. Any identity change
+                    // re-collects deps as before.
+                    let identities_same = word.len() == shaped.word_bound.len()
+                        && word.iter().zip(&shaped.word_bound).enumerate().all(|(index, (old, new))| {
+                            (index % 3 == 2 && index + 1 < word.len()) || old == new
+                        });
+                    let deps = if identities_same {
+                        deps
+                    } else if shaped.deps.is_empty() {
+                        collect_deps()
+                    } else {
+                        shaped.deps.clone()
+                    };
+                    word.clone_from(&shaped.word_bound);
+                    GraphBinding::Bound { launch, word, deps }
+                }
+                (_, GraphBinding::Bound { mut launch, mut word, .. }) => {
+                    launch.clone_from(&shaped.launch_bound);
+                    word.clone_from(&shaped.word_bound);
+                    let deps = if shaped.deps.is_empty() {
+                        collect_deps()
+                    } else {
+                        shaped.deps.clone()
+                    };
+                    GraphBinding::Bound { launch, word, deps }
+                }
+                (_, GraphBinding::Unbound) => {
+                    let deps = if shaped.deps.is_empty() {
+                        collect_deps()
+                    } else {
+                        shaped.deps.clone()
+                    };
+                    GraphBinding::Bound {
+                        launch: shaped.launch_bound.clone(),
+                        word: shaped.word_bound.clone(),
+                        deps,
+                    }
+                }
             };
             if kind == ReplayUpdate::Launches {
                 self.count_updated(&shaped.key);
@@ -1440,7 +1540,7 @@ impl<G: RecordedGraph> Replays<G> {
         taken: &[u64],
         mut stop: impl FnMut(GraphCensus) -> bool,
     ) -> Vec<Instance<G>> {
-        let taken_set: HashSet<u64> = taken.iter().copied().collect();
+        let taken_set: FastSet<u64> = taken.iter().copied().collect();
         let mut others = entries
             .graphs
             .iter()

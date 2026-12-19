@@ -5409,17 +5409,22 @@ pub(crate) struct PlanRun {
 /// cut.
 pub(super) fn graph_segments(list: &impl DispatchList, runs: Option<&[PlanRun]>) -> Vec<(Range<usize>, usize)> {
     let runs = runs.unwrap_or_default();
-    let starts = runs
+    // Sorted Vec + binary search instead of a BTreeSet: this runs per
+    // submission, and the set's per-node allocation cost more than the
+    // segmentation it feeds.
+    let mut starts = runs
         .iter()
         .flat_map(|run| {
             let bounds = run.timelines.iter().filter(|_| !run.holds_timelines);
             std::iter::once(run.calls.start).chain(bounds.map(|&(position, _)| run.calls.start + position))
         })
-        .collect::<std::collections::BTreeSet<_>>();
-    let mut segments = Vec::new();
+        .collect::<Vec<_>>();
+    starts.sort_unstable();
+    starts.dedup();
+    let mut segments = Vec::with_capacity(starts.len() + 1);
     let mut first = 0;
     for boundary in 0..=list.count() {
-        let divides = boundary > first && starts.contains(&boundary);
+        let divides = boundary > first && starts.binary_search(&boundary).is_ok();
         let inside = || runs.iter().find(|run| run.inside(boundary));
         let held = || inside().is_some_and(|run| run.holds(boundary));
         let stamped = !list.stamps(boundary).is_empty() && !held();
@@ -5550,27 +5555,27 @@ impl ReplayKeys<'_> {
         };
         let mut key = vec![shape, (calls.start - run.calls.start) as u64, (calls.end - run.calls.start) as u64];
         if let Some(encoded) = self.encoded {
-            key.extend(encoded_words(encoded, calls.clone()));
+            extend_encoded_words(&mut key, encoded, calls.clone());
         }
         key.extend(form);
         key
     }
 }
 
-/// The encoded launches of `calls` as words of a replay key, one bit a
-/// launch: two submissions of one plan encoding different launches replay
-/// different graphs.
-pub(super) fn encoded_words(encoded: &[Vec<bool>], calls: Range<usize>) -> Vec<u64> {
-    let mut words = Vec::new();
+/// Append the encoded launches of `calls` as words of a replay key, one
+/// bit a launch: two submissions of one plan encoding different launches
+/// replay different graphs. Written into the caller's buffer so shaping a
+/// segment allocates no temporary Vec per submission.
+pub(super) fn extend_encoded_words(words: &mut Vec<u64>, encoded: &[Vec<bool>], calls: Range<usize>) {
+    let base = words.len();
     for (bit, launch) in encoded[calls].iter().flatten().enumerate() {
         if bit % 64 == 0 {
             words.push(0);
         }
         if *launch {
-            *words.last_mut().expect("a word per 64 launches") |= 1 << (bit % 64);
+            words[base + bit / 64] |= 1 << (bit % 64);
         }
     }
-    words
 }
 
 #[cfg(test)]
