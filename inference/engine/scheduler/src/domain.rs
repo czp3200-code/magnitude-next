@@ -144,8 +144,9 @@ fn submit<F: ProgramFamily>(
     provisioned: Option<DomainRequirements>,
 ) -> Result<DomainFlight<F>, SubmitFailure> {
     let operations = group.operations.as_slice();
+    static TRACE_FLIGHTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let reserve_started = (group.lane == DomainLane::Head
-        && std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some())
+        && *TRACE_FLIGHTS.get_or_init(|| std::env::var_os("MAGNITUDE_TRACE_FLIGHTS").is_some()))
     .then(std::time::Instant::now);
     let reserved = match provisioned {
         Some(requirements) => domain.reserve_provisioned(operations, requirements),

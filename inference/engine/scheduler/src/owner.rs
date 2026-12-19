@@ -2314,7 +2314,7 @@ impl<F: ProgramFamily> Service<F> {
                         let boundary = std::mem::take(&mut deferred_boundary);
                         // The round's members end with a fatal error, not
                         // dropped with the round.
-                        if let Err(error) = self.step(None, boundary) {
+                        if let Err(error) = self.step(None, boundary, true) {
                             return Err((Some(round.members), error));
                         }
                         unload |= std::mem::take(&mut self.unloaded);
@@ -2331,7 +2331,7 @@ impl<F: ProgramFamily> Service<F> {
                 }
                 Pipeline::Idle(mut bindings) => {
                     let t_step = self.pre_submit.is_some().then(Instant::now);
-                    self.step(Some(&mut bindings), false).map_err(|error| (None, error))?;
+                    self.step(Some(&mut bindings), false, true).map_err(|error| (None, error))?;
                     if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
                         trace.step_idle += t.elapsed();
                     }
@@ -2360,7 +2360,7 @@ impl<F: ProgramFamily> Service<F> {
                         Selected::Retry => Pipeline::Idle(bindings),
                         Selected::Empty => {
                             if std::mem::take(&mut deferred_boundary) {
-                                self.step(Some(&mut bindings), true).map_err(|error| (None, error))?;
+                                self.step(Some(&mut bindings), true, true).map_err(|error| (None, error))?;
                                 unload |= std::mem::take(&mut self.unloaded);
                                 if unload {
                                     self.publish_ready().map_err(|error| (None, error))?;
@@ -2386,8 +2386,8 @@ impl<F: ProgramFamily> Service<F> {
     /// where it is a flight's: the timed reading it leaves kept for the
     /// run's end ([`Self::ran`]); an unload is the host's
     /// ([`MemoryHost::unload`]).
-    fn step(&mut self, bindings: Option<&mut StateBindings>, boundary: bool) -> Result<(), RequestError> {
-        let observed = self.observe(bindings, boundary)?;
+    fn step(&mut self, bindings: Option<&mut StateBindings>, boundary: bool, full: bool) -> Result<(), RequestError> {
+        let observed = self.observe(bindings, boundary, full)?;
         if observed.reread != Reread::Unread {
             self.reread = observed.reread;
         }
@@ -2424,9 +2424,9 @@ trait MemoryStep: MemoryHost + Sized {
     /// the timed reading the step leaves. This is the owner's own work,
     /// which serves no request: no launch is charged the time it takes
     /// (`ExecutorDomain::owner_worked`).
-    fn observe(&mut self, bindings: Option<&mut StateBindings>, boundary: bool) -> Result<Observed, RequestError> {
+    fn observe(&mut self, bindings: Option<&mut StateBindings>, boundary: bool, full: bool) -> Result<Observed, RequestError> {
         let began = std::time::Instant::now();
-        let observed = self.observe_memory(bindings, boundary);
+        let observed = self.observe_memory(bindings, boundary, full);
         let elapsed = began.elapsed();
         if boundary {
             self.domain().boundary_owner_worked(elapsed);
@@ -2456,7 +2456,7 @@ trait MemoryStep: MemoryHost + Sized {
     /// Where no flight holds the bindings, what claims took of the cache is
     /// freed and the bank follows its target at every step: neither reads
     /// the OS.
-    fn observe_memory(&mut self, mut bindings: Option<&mut StateBindings>, boundary: bool) -> Result<Observed, RequestError> {
+    fn observe_memory(&mut self, mut bindings: Option<&mut StateBindings>, boundary: bool, full: bool) -> Result<Observed, RequestError> {
         // A cut of the expert bank a chain's encoding began beside its
         // running steps (`ExecutorDomain::take_running_release`) is a shrink
         // this owner holds as begun: the advance that finishes it reports
@@ -2480,9 +2480,14 @@ trait MemoryStep: MemoryHost + Sized {
             }
             completed |= self.advance_expert_bank()?;
             completed |= self.advance_slot_release();
-            let prefix = self.prefix_value();
-            self.domain().value_cache(prefix).map_err(classify_domain_error)?;
-            self.domain().value_state().map_err(classify_domain_error)?;
+            // Valuation only ranks cache for a later reclaim; on the
+            // target-to-head leg it would sit between selection and the
+            // drafter launch, so it runs once per round (head-to-target).
+            if full {
+                let prefix = self.prefix_value();
+                self.domain().value_cache(prefix).map_err(classify_domain_error)?;
+                self.domain().value_state().map_err(classify_domain_error)?;
+            }
         }
         let pressured = self.domain().take_pressure();
         let readings_generation = self.domain().readings_generation();
@@ -2515,14 +2520,18 @@ trait MemoryStep: MemoryHost + Sized {
             }
         };
         if let Some(bindings) = bindings {
-            let sizing = [BankTier::Bank, BankTier::Host].map(|tier| self.domain().sizing_terms(tier));
             self.follow_yields(bindings)?;
-            // `follow_cache_targets` runs only here (in `between_flights`) for
-            // external `HostRam` pressure and bank growth targets — never to
-            // make room for claims, which reclaim synchronously inside
-            // `Ledger::admit_or_reclaim`. Both paths reach the same bank shrink
-            // release (`ExpertBank::release_evicted`).
-            self.follow_cache_targets(bindings, sizing)?;
+            // Bank target following likewise waits for the round's full
+            // step; a resize deferred one leg is followed then.
+            if full {
+                let sizing = [BankTier::Bank, BankTier::Host].map(|tier| self.domain().sizing_terms(tier));
+                // `follow_cache_targets` runs only here (in `between_flights`) for
+                // external `HostRam` pressure and bank growth targets — never to
+                // make room for claims, which reclaim synchronously inside
+                // `Ledger::admit_or_reclaim`. Both paths reach the same bank shrink
+                // release (`ExpertBank::release_evicted`).
+                self.follow_cache_targets(bindings, sizing)?;
+            }
         }
         let Some(read) = read else {
             return Ok(Observed { unload: false, reread: Reread::Unread });
@@ -2962,7 +2971,7 @@ impl<H: MemoryHost> MemoryStep for H {}
 pub fn between_flights<H: MemoryHost>(host: &mut H, bindings: Option<&mut StateBindings>) -> Result<bool, RequestError> {
     let holdings = host.domain().byte_holdings_generation();
     let boundary = host.memory().boundary_read_due(holdings, true);
-    host.observe(bindings, boundary).map(|observed| observed.unload)
+    host.observe(bindings, boundary, true).map(|observed| observed.unload)
 }
 
 /// The one relief of a claim short of memory, for every host: from its
@@ -3651,12 +3660,13 @@ impl<F: ProgramFamily> Service<F> {
             match submit_group_provisioned(&mut self.domain, bindings, &group_, requirements, self.wakes.completion()) {
                 Ok(flight) => {
                     let mut prefix_uses = Vec::new();
-                    let requests = group_
-                        .operations()
-                        .iter()
-                        .map(Operation::request)
-                        .collect::<BTreeSet<_>>();
-                    for request in requests {
+                    let mut seen: Vec<RequestId> = Vec::new();
+                    for operation in group_.operations() {
+                        let request = operation.request();
+                        if seen.contains(&request) {
+                            continue;
+                        }
+                        seen.push(request);
                         let source = round
                             .members
                             .get(&request)
@@ -3832,9 +3842,13 @@ impl<F: ProgramFamily> Service<F> {
         let growth = |current: &Result<DomainRequirements, DomainError>| {
             matches!(current, Err(DomainError::Capacity(capacity)) if capacity.resource == ResourceKind::RequestState)
         };
-        let own = group_.operations().iter().map(Operation::request).collect::<BTreeSet<_>>();
-        let others = round.members.keys().copied().filter(|id| !own.contains(id)).collect::<BTreeSet<_>>();
-        if growth(&current) && !pending && !others.is_empty() {
+        let others = if growth(&current) && !pending {
+            let own = group_.operations().iter().map(Operation::request).collect::<BTreeSet<_>>();
+            round.members.keys().copied().filter(|id| !own.contains(id)).collect::<BTreeSet<_>>()
+        } else {
+            BTreeSet::new()
+        };
+        if !others.is_empty() {
             self.withdraw(round, &others);
             Relieved { current, pending } = self.relieve_excluding(
                 bindings,
@@ -4084,6 +4098,7 @@ impl<F: ProgramFamily> Service<F> {
             self.pre_submit = None;
         }
         let is_head = matches!(outcomes, FlightOutcomes::Head(_));
+        let is_target = matches!(outcomes, FlightOutcomes::Target(_));
         let t_reconcile = self.pre_submit.is_some().then(Instant::now);
         let reconciled = match outcomes {
             FlightOutcomes::Target(pending) => self.reconcile_target(&mut round, pending, &operations),
@@ -4121,7 +4136,7 @@ impl<F: ProgramFamily> Service<F> {
         let holdings = self.domain().byte_holdings_generation();
         let boundary = self.memory().boundary_read_due(holdings, !is_head);
         let t_step = self.pre_submit.is_some().then(Instant::now);
-        if let Err(error) = self.step(Some(&mut bindings), false) {
+        if let Err(error) = self.step(Some(&mut bindings), false, !is_target) {
             return Err((Some(round.members), error));
         }
         if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_step) {
@@ -4138,10 +4153,15 @@ impl<F: ProgramFamily> Service<F> {
             self.finish_round(round).map_err(|error| (None, error))?;
             return Ok(Pipeline::Idle(bindings));
         }
-        let t_pub = self.pre_submit.is_some().then(Instant::now);
-        self.publish_members(&mut round);
-        if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_pub) {
-            trace.publish_members += t.elapsed();
+        // A head flight accepts no new output: what the target accepted
+        // was published before it launched, so only a closed receiver
+        // would be found here, one flight earlier than the round's end.
+        if !is_head {
+            let t_pub = self.pre_submit.is_some().then(Instant::now);
+            self.publish_members(&mut round);
+            if let (Some(trace), Some(t)) = (&mut self.pre_submit, t_pub) {
+                trace.publish_members += t.elapsed();
+            }
         }
         self.advance(round, bindings)
     }
@@ -4152,17 +4172,12 @@ impl<F: ProgramFamily> Service<F> {
         pending: Vec<PendingOperationOutcome>,
         operations: &[Operation],
     ) -> Result<(), RequestError> {
-        let expected = operations
-            .iter()
-            .map(|operation| (operation.request(), operation))
-            .collect::<BTreeMap<_, _>>();
-        let actual = pending
-            .iter()
-            .map(PendingOperationOutcome::request)
-            .collect::<BTreeSet<_>>();
+        // Outcomes are built in submitted order (`finish_target_work`).
         if pending.len() != operations.len()
-            || actual.len() != pending.len()
-            || actual != expected.keys().copied().collect()
+            || pending
+                .iter()
+                .zip(operations)
+                .any(|(item, operation)| item.request() != operation.request())
         {
             return Err(invariant("service target flight")(
                 "executor outcomes do not match submitted request identities".into(),
@@ -4173,7 +4188,7 @@ impl<F: ProgramFamily> Service<F> {
         let rows = operations.iter().map(Operation::row_count).sum::<usize>();
         for item in pending {
             let request = item.request();
-            if !matches!(expected[&request], Operation::Forward { .. }) {
+            if !matches!(operations.iter().find(|op| op.request() == request), Some(Operation::Forward { .. })) {
                 return Err(invariant("service target flight")(
                     "target flight contains a non-forward operation".into(),
                 ));
@@ -4245,17 +4260,12 @@ impl<F: ProgramFamily> Service<F> {
         pending: Vec<PendingOperationOutcome>,
         operations: &[Operation],
     ) -> Result<(), RequestError> {
-        let expected = operations
-            .iter()
-            .map(|operation| (operation.request(), operation))
-            .collect::<BTreeMap<_, _>>();
-        let actual = pending
-            .iter()
-            .map(PendingOperationOutcome::request)
-            .collect::<BTreeSet<_>>();
+        // Outcomes are built in submitted order (`finish_head`).
         if pending.len() != operations.len()
-            || actual.len() != pending.len()
-            || actual != expected.keys().copied().collect()
+            || pending
+                .iter()
+                .zip(operations)
+                .any(|(item, operation)| item.request() != operation.request())
         {
             return Err(invariant("service method flight")(
                 "method outcomes do not match submitted requests".into(),
@@ -4265,7 +4275,10 @@ impl<F: ProgramFamily> Service<F> {
         let rows = operations.iter().map(Operation::row_count).sum::<usize>();
         for item in pending {
             let request = item.request();
-            let operation = expected[&request];
+            let operation = operations
+                .iter()
+                .find(|op| op.request() == request)
+                .expect("identity checked above");
             let correct = matches!(operation, Operation::Head { .. })
                 && matches!(item.outcome(), Outcome::Head { .. });
             let Some(member) = round.members.get_mut(&request) else {
@@ -4889,6 +4902,9 @@ impl<F: ProgramFamily> MemoryHost for Service<F> {
     }
 
     fn evict_owed_prefixes(&mut self) -> bool {
+        if self.domain.prefix_owed() == 0 {
+            return false;
+        }
         let held = self.held_entries(None);
         let mut evicted = false;
         while self.domain.prefix_owed() > 0 && self.prefix_cache.evict_one(&held) {
@@ -6947,7 +6963,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
             Pipeline::InFlight(..) => panic!("fresh owner must start idle"),
         };
         // Initial boundary reads memory and records `last_read_holdings`.
-        let observed = service.observe(Some(&mut bindings), true).unwrap();
+        let observed = service.observe(Some(&mut bindings), true, true).unwrap();
         assert!(!observed.unload);
         let readings_after_target = service.domain.readings_generation();
         assert_eq!(service.memory.last_read_holdings, Some(service.domain.byte_holdings_generation()));
@@ -6956,7 +6972,7 @@ let Ok(residency) = service.make_resident(id, &mut record, generation, bindings)
         // skips OS/driver `read_memory()` and completes in < 100 µs.
         let started = std::time::Instant::now();
         for _ in 0..100 {
-            let head = service.observe(Some(&mut bindings), false).unwrap();
+            let head = service.observe(Some(&mut bindings), false, true).unwrap();
             assert!(!head.unload);
             assert_eq!(head.reread, Reread::Unread);
         }

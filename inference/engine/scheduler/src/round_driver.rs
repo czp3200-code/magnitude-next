@@ -110,7 +110,8 @@ fn stage_outcome(
         return Err("target round returned a non-forward outcome".into());
     };
     let samples = forward.samples(rows)?;
-    if std::env::var_os("MAGNITUDE_TRACE_TARGET").is_some() {
+    static TRACE_TARGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE_TARGET.get_or_init(|| std::env::var_os("MAGNITUDE_TRACE_TARGET").is_some()) {
         eprintln!(
             "target round {:?} input_rows={} selections={} samples={:?}",
             forward.kind,
